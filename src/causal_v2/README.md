@@ -69,7 +69,7 @@ The variant sets C and the automatic tile length, so pass the same `tensor_cores
 
 1. `tile_sums_kernel` (K1): grid (tiles·L, B·H), 256 threads.
    It is the non-causal bucket build: it calls `stage_tokens` and `accumulate_stage` from `race_internal.cuh`, and only the outer tile loop is local, because the non-causal kernel fixes the tile at `kBuildTileTokens` = 2048 while the causal tile length is chosen at run time.
-2. `tile_scan_kernel` (K2): one thread per float of a tile's slice (all streams at once), each walking the tiles in index order and writing exclusive prefixes in place, 8 loads in flight per thread.
+2. `tile_scan_kernel` (K2): one thread per float of a tile's slice (all streams at once), each walking the tiles in index order and writing exclusive prefixes in place, up to 32 loads in flight per thread (`kScanUnroll`).
    The order is fixed, so the scan is bitwise reproducible.
 3. `output_pass_kernel` (K3): grid (tiles, B·H), 256 threads, one CTA per tile.
    It loads the tile's prefix into shared memory and walks the tile's sub-chunks of C tokens in order.
@@ -121,7 +121,11 @@ python -m pytest -q tests/test_forward_cuda.py                         # GPU
 RACE_CAUSAL_HUGE=1 python -m pytest -q tests/test_forward_cuda.py -k 2_to_the_31   # 2^31 elements, ~25 GB
 python bench/bench_causal.py                                           # v2a, T = 2^14 .. 2^21, B·H = 8
 python bench/bench_causal.py --variant v2b                             # v2b, same table
+python bench/bench_causal.py --tile-tokens 0,64,128,256                # also force these tile lengths
 ```
+
+`--tile-tokens` times each listed tile length (0 is the automatic choice) that is a multiple of C and not longer than T rounded up to C.
+The lengths are timed in turns, one run each, so clock drift affects them alike; `*` in the T_blk column marks the automatic choice.
 
 Run each test directory on its own: `src/noncausal` also has a `reference.py` and a `tests/test_reference.py`.
 

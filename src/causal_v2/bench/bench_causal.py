@@ -18,8 +18,16 @@ GB/s and % of peak use the model bytes; "min GB/s" uses the minimum bytes.
 Peak memory is torch.cuda.max_memory_allocated over the timed runs,
 including the inputs, so it states what a T-token forward needs.
 
+--tile-tokens takes a comma list of tile lengths (0 is the automatic choice,
+the default). Each (configuration, T) row is repeated for every length that
+is a positive multiple of the variant's sub-chunk C and not longer than T
+rounded up to C; T_blk shows the length used and a * marks the automatic one.
+Several lengths are timed interleaved, one run of each in turn, so slow
+clock or power drift during the runs affects all of them alike; the peak
+memory of each is then taken over its warmup runs.
+
 Usage: python bench/bench_causal.py [--variant v2a|v2b] [--min-log2 14] [--max-log2 21]
-       [--baseline-max-log2 21] [--skip-baseline]
+       [--baseline-max-log2 21] [--skip-baseline] [--tile-tokens 0,64,128]
 """
 from __future__ import annotations
 
@@ -69,21 +77,23 @@ def peak_bandwidth_gbps(device_name: str) -> float | None:
     return None
 
 
+def event_ms(fn) -> float:
+    """Wall time of one fn() on the current stream, in milliseconds."""
+    start = torch.cuda.Event(enable_timing=True)
+    stop = torch.cuda.Event(enable_timing=True)
+    start.record()
+    fn()
+    stop.record()
+    stop.synchronize()
+    return start.elapsed_time(stop)
+
+
 def median_ms(fn, warmup: int, runs: int) -> float:
     """Median wall time of fn() on the current stream, in milliseconds."""
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
-    times = []
-    for _ in range(runs):
-        start = torch.cuda.Event(enable_timing=True)
-        stop = torch.cuda.Event(enable_timing=True)
-        start.record()
-        fn()
-        stop.record()
-        stop.synchronize()
-        times.append(start.elapsed_time(stop))
-    return statistics.median(times)
+    return statistics.median(event_ms(fn) for _ in range(runs))
 
 
 def model_bytes(seq_len: int, head_dim: int, num_planes: int, num_tables: int, tile_tokens: int) -> int:
@@ -94,12 +104,34 @@ def model_bytes(seq_len: int, head_dim: int, num_planes: int, num_tables: int, t
     return token_bytes + state_bytes
 
 
-def time_forward(race, q, k, v, W, beta, tensor_cores: bool) -> tuple[float, float]:
-    """(median ms, peak GiB) of the v2a (tensor_cores=False) or v2b forward."""
-    torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats()
-    ms = median_ms(lambda: race.forward(q, k, v, W, beta, tensor_cores=tensor_cores), WARMUP_RUNS, TIMED_RUNS)
-    return ms, torch.cuda.max_memory_allocated() / 2**30
+def time_forward(race, q, k, v, W, beta, tensor_cores: bool, tile_tokens: list[int]) -> list[tuple[float, float]]:
+    """(median ms, peak GiB) of the v2a (tensor_cores=False) or v2b forward for each tile length.
+
+    With one length this is median_ms; with several, the timed runs take turns.
+    """
+    fns = [lambda tile=tile: race.forward(q, k, v, W, beta, tile_tokens=tile, tensor_cores=tensor_cores)
+           for tile in tile_tokens]
+    if not fns:
+        return []
+    if len(fns) == 1:
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        ms = median_ms(fns[0], WARMUP_RUNS, TIMED_RUNS)
+        return [(ms, torch.cuda.max_memory_allocated() / 2**30)]
+
+    peaks = []
+    for fn in fns:
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        for _ in range(WARMUP_RUNS):
+            fn()
+        torch.cuda.synchronize()
+        peaks.append(torch.cuda.max_memory_allocated() / 2**30)
+    times = [[] for _ in fns]
+    for _ in range(TIMED_RUNS):
+        for fn, fn_times in zip(fns, times):
+            fn_times.append(event_ms(fn))
+    return [(statistics.median(fn_times), peak) for fn_times, peak in zip(times, peaks)]
 
 
 def time_baseline(q, k, v, W) -> tuple[float, float] | None:
@@ -126,6 +158,25 @@ def time_baseline(q, k, v, W) -> tuple[float, float] | None:
         torch.cuda.empty_cache()
 
 
+def parse_tile_tokens(text: str) -> list[int]:
+    values = [int(part) for part in text.split(",") if part.strip()]
+    if not values or any(value < 0 for value in values):
+        raise argparse.ArgumentTypeError("expected a comma list of tile lengths >= 0")
+    return values
+
+
+def tiles_to_run(requested: list[int], auto: int, chunk: int, seq_len: int) -> list[tuple[int, bool]]:
+    """(tile length, is the automatic choice) per requested length valid for this shape, without repeats."""
+    tiles = []
+    for value in requested:
+        tile = auto if value == 0 else value
+        if value != 0 and (tile % chunk or tile >= seq_len + chunk):
+            continue
+        if tile not in tiles:
+            tiles.append(tile)
+    return [(tile, tile == auto and 0 in requested) for tile in tiles]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--variant", choices=["v2a", "v2b"], default="v2a",
@@ -134,6 +185,8 @@ def main() -> None:
     parser.add_argument("--max-log2", type=int, default=21)
     parser.add_argument("--baseline-max-log2", type=int, default=21)
     parser.add_argument("--skip-baseline", action="store_true")
+    parser.add_argument("--tile-tokens", type=parse_tile_tokens, default=[0],
+                        help="comma list of tile lengths to time, 0 = automatic (default: 0)")
     args = parser.parse_args()
 
     race = load_extension(verbose=False)
@@ -161,25 +214,35 @@ def main() -> None:
             shape = (1, STREAMS, seq_len, head_dim)
             q, k, v = (torch.randn(shape, device="cuda", generator=gen, dtype=torch.bfloat16)
                        for _ in range(3))
-            tile_tokens = race.select_tile_tokens(STREAMS, seq_len, head_dim, num_planes, num_tables,
-                                                  tensor_cores)
-            ms, peak_gib = time_forward(race, q, k, v, W, beta, tensor_cores)
-            bytes_model = model_bytes(seq_len, head_dim, num_planes, num_tables, tile_tokens)
-            gbps = bytes_model / (ms * 1e-3) / 1e9
-            min_gbps = STREAMS * seq_len * 8 * head_dim / (ms * 1e-3) / 1e9
-            percent = f"{100 * gbps / peak:6.1f}%" if peak else "    n/a"
+            auto_tile = race.select_tile_tokens(STREAMS, seq_len, head_dim, num_planes, num_tables,
+                                                tensor_cores)
+            chunk = race.sub_chunk_tokens(head_dim, num_planes, tensor_cores)
+            tiles = tiles_to_run(args.tile_tokens, auto_tile, chunk, seq_len)
+            # Alone, the automatic choice runs with tile_tokens=0 as callers use it; next to
+            # forced lengths it is forced too, so all of them pay the same host cost.
+            timings = time_forward(race, q, k, v, W, beta, tensor_cores,
+                                   [0 if is_auto and len(tiles) == 1 else tile for tile, is_auto in tiles])
             baseline = "skipped"
-            if not args.skip_baseline and log2_t <= args.baseline_max_log2:
+            if tiles and not args.skip_baseline and log2_t <= args.baseline_max_log2:
                 result = time_baseline(q, k, v, W)
                 baseline = "OOM" if result is None else result
-            if isinstance(baseline, tuple):
-                base_ms, base_gib = baseline
-                base_cols = f"{base_ms:>9.2f} {base_gib:>8.2f} {base_ms / ms:>7.1f}x"
-            else:
-                base_cols = f"{baseline:>9} {'':>8} {'':>8}"
-            print(f"{head_dim:>3} {num_planes:>2} {num_tables:>2} {seq_len:>8} {tile_tokens:>5} {ms:>9.3f} "
-                  f"{STREAMS * seq_len / ms / 1e3:>8.1f} {gbps:>7.1f} {percent:>7} {min_gbps:>8.1f} "
-                  f"{peak_gib:>8.2f} {base_cols}")
+            if not tiles:
+                print(f"{head_dim:>3} {num_planes:>2} {num_tables:>2} {seq_len:>8}  no valid tile length "
+                      f"(multiples of {chunk})")
+            for (tile_tokens, is_auto), (ms, peak_gib) in zip(tiles, timings):
+                bytes_model = model_bytes(seq_len, head_dim, num_planes, num_tables, tile_tokens)
+                gbps = bytes_model / (ms * 1e-3) / 1e9
+                min_gbps = STREAMS * seq_len * 8 * head_dim / (ms * 1e-3) / 1e9
+                percent = f"{100 * gbps / peak:6.1f}%" if peak else "    n/a"
+                if isinstance(baseline, tuple):
+                    base_ms, base_gib = baseline
+                    base_cols = f"{base_ms:>9.2f} {base_gib:>8.2f} {base_ms / ms:>7.1f}x"
+                else:
+                    base_cols = f"{baseline:>9} {'':>8} {'':>8}"
+                tile_col = f"{tile_tokens}*" if is_auto and args.tile_tokens != [0] else str(tile_tokens)
+                print(f"{head_dim:>3} {num_planes:>2} {num_tables:>2} {seq_len:>8} {tile_col:>5} {ms:>9.3f} "
+                      f"{STREAMS * seq_len / ms / 1e3:>8.1f} {gbps:>7.1f} {percent:>7} {min_gbps:>8.1f} "
+                      f"{peak_gib:>8.2f} {base_cols}")
             del q, k, v
             torch.cuda.empty_cache()
         print()

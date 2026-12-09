@@ -254,9 +254,12 @@ Three ways to run it (T = 2M, N = 8, config A with T_blk = 2048: 1,024 tiles per
 | tree scan over the tile axis (Blelloch / Hillis-Steele) | log2(1024) = 10 levels | ≥ 4·ws (up-sweep and down-sweep) | yes, if the tree is fixed | slower: doubles traffic to buy parallelism that is not needed |
 
 Why a sequential walk over tiles is fine: the parallelism is already large across the S·(d+1) elements of each record, so the tile axis only has to be walked once, in order.
-The loads for later tiles do not depend on the running sum, so unrolling the tile loop by 8 keeps about 8 loads in flight per thread.
-That is 33,280 × 8 × 4 B ≈ 1.06 MB in flight, close to the ~1.1 MB that Little's law asks for on A100 (1555 GB/s × ~700 ns latency).
-If Nsight shows K2 below ~70% of bandwidth, unroll deeper or switch to float4 loads (4 elements per thread).
+The loads for later tiles do not depend on the running sum, so unrolling the tile loop by 32 keeps up to 32 loads in flight per thread.
+The first version unrolled by 8: 33,280 × 8 × 4 B ≈ 1.06 MB in flight, close to the ~1.1 MB that Little's law asks for on A100 (1555 GB/s × ~700 ns latency).
+That was not enough: H100 ncu at 256 tiles showed K2 at 15% of DRAM bandwidth and 3.8% SM use, with 13% of the warp slots active (130 CTAs) and every thread waiting on 32 dependent rounds of 8 loads.
+The kernel therefore unrolls by 32 (8 rounds at 256 tiles); the adds stay in tile order, so the results are the same bits.
+The cost is 128 registers per thread instead of 47, so an SM holds 2 scan CTAs instead of 5: config A's 130 CTAs still fit at once on A100, H100 and L40S, but config B's 516 run in 3 waves on A100 and 2 on H100.
+If Nsight still shows K2 below ~70% of bandwidth, switch to float4 loads (4 elements per thread).
 Grid: x over record elements in groups of 256 (one element per thread, covering the S·d elements of ws_B and the S elements of ws_A), y over streams.
 Fallback if N·S·d is small and T huge (for example N = 1): split the tile axis into G groups, scan each group, then add fixed group offsets; still a fixed order, still deterministic.
 
@@ -944,7 +947,7 @@ v2a follows this design with these differences (the reasons are in the header of
 - **K1 is not the non-causal K1 binary unchanged** (section 4).
   It calls the non-causal `stage_tokens` and `accumulate_stage` from `src/noncausal/kernels/race_internal.cuh`, and only the outer tile loop is local, because the non-causal kernel fixes its tile at 2048 tokens while the causal tile length is chosen at run time.
 - **K2 runs one thread per float of a tile's slice for all streams at once**, instead of a grid with y over streams (section 5).
-  Each thread walks the tiles in index order with 8 loads in flight, so the scan is still bitwise reproducible.
+  Each thread walks the tiles in index order with up to 32 loads in flight, so the scan is still bitwise reproducible.
 - **T_blk is chosen by a rule rather than the clamp formula of section 3.3**: the smallest power of two ≥ C whose state traffic 16·S·(d+1)/T_blk bytes per token is at most 5% of the 12·d bytes of Q/K/V/O traffic (2048 for config A, 4096 for config B), shrunk for short sequences to about 4 waves of K3 CTAs, never below C.
 - **K1 and K3 compute Φ_K with different fp32 operation orders** (a warp butterfly in K1, one thread's serial dot product in K3).
   That is harmless: each contribution enters A and B with the same Φ value, so Num and Den stay consistent and a constant V still comes back exactly.
