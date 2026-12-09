@@ -221,6 +221,8 @@ The forward's build keeps one table's R·d accumulators in registers per CTA; ho
 So `query_grad_kernel` writes the per-token pair (1/Denᵢ, dDenᵢ), and the build reads q and dO a second time (the L CTAs of a tile share that read through L2).
 
 Each per-token kernel runs one warp per token.
+The hash uses the forward's dot products and butterflies, one plane at a time; lane l·P + t keeps the sum for plane t of table l, so one tanh and one sigmoid pair per lane cover all L·P ≤ 20 planes of a token.
+u and the sigmoids go to per-warp shared memory, and every lane builds its φ[r] from there in the forward's plane order.
 The R dot products of length d (y on the query side, dB · v on the key side) are computed as lane partials over each lane's d/32 columns, followed by a reduce-scatter that leaves lane r holding corner r (`corner_reduce_scatter`, R − 1 + 5 − P shuffles).
 Sums over corners (h, Den, gNum) are butterflies over the low P lane bits.
 Every sum has a fixed order (serial per thread, a fixed pairwise tree over tiles, fixed warp order within a CTA, and a fixed one-CTA tree for dβ), and there are no atomics, so the gradients are bitwise reproducible.

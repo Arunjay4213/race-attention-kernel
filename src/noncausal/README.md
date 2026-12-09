@@ -101,7 +101,7 @@ Double backward raises (`once_differentiable`).
 
 The backward is five launches on one stream (`race_backward` in `kernels/race_bwd.h`):
 
-1. `query_grad_kernel`: grid (⌈N/1024⌉, B·H), one warp per query token, A, B and the planes in dynamic shared memory (up to 85 KB, opted in above 48 KB).
+1. `query_grad_kernel`: grid (⌈N/1024⌉, B·H), one warp per query token, A, B and the planes in dynamic shared memory (up to 85.5 KB, opted in above 48 KB).
    Three passes over the tables per token: hash, then y = B · dO with Den and g · Num, then dφ, the chain rule through φ and tanh, and dq.
    Writes dq, a per-token pair (1/Den, dDen), and one β partial per CTA.
 2. `bucket_build_kernel<D, P, true>`: the forward's bucket build over (q, dO) with the per-token pair as weights, giving per-tile dB and dA.
@@ -167,7 +167,7 @@ Without that bound the round trip exceeds the backward tolerance by up to 7.2× 
 For the backward:
 
 - `corner_reduce_scatter` (`race_common.cuh`): the lane and corner bookkeeping of the grouped folds. `tests/test_backward_emulation.py` runs the same algorithm lane by lane, so a mismatch there points at the CUDA transcription.
-- The `__syncwarp` placement in `query_grad_kernel` and `key_grad_kernel`: lanes 0..R−1 and 0..P−1 write per-warp scratch that every lane reads after the next `__syncwarp`.
+- The `__syncwarp` placement in `query_grad_kernel` and `key_grad_kernel`: lanes 0..R−1 (φ, y), lanes 0..L·P−1 (u and the sigmoids, lane l·P + t for plane t of table l; lanes 0..P−1 in `query_grad_kernel<128, 5>`, which hashes one table at a time) and lanes 0..P−1 (dℒ/dz) write per-warp scratch that every lane reads after the next `__syncwarp`.
 - `reciprocal` in `race_bwd.cu` (hardware approximation plus one Newton step, used for the sigmoids and 1/Den): if dq or dk is off by about 1 ulp everywhere, compare it with `1.0f / x`.
 - The weighted staging in `bucket_build_kernel<D, P, true>`: the per-token pair (1/Den, dDen) scales the value row and the mass.
 - The launch bound `__launch_bounds__(256, 4)` on the per-token kernels caps them at 64 registers; if a future nvcc spills there, the ptxas report will say so.
