@@ -89,6 +89,17 @@ def test_backward_multi_level_tree_reduce(race, seq_len):
     run_and_check(race, 1, 1, seq_len, 128, 5, 2, BETA)
 
 
+@pytest.mark.parametrize("beta", [1.0, 4.0])
+@pytest.mark.parametrize("num_tables", [1, 2, 3, 4])
+@pytest.mark.parametrize("num_planes", [1, 2, 3, 4, 5])
+@pytest.mark.parametrize("head_dim", HEAD_DIMS)
+def test_backward_every_table_plane_lane(race, head_dim, num_planes, num_tables, beta):
+    # On the key side the chain rule through phi gives lane l * P + t its own
+    # (table, plane) sum; every L * P from 1 to 20, including P = 3, which the
+    # other shape lists leave out.
+    run_and_check(race, 1, 2, 129, head_dim, num_planes, num_tables, beta)
+
+
 @pytest.mark.parametrize("seq_len", [129, 2048 * 65])
 def test_backward_runs_are_bitwise_identical(race, seq_len):
     q, k, v, W = make_bf16_inputs(3, 1, 4, seq_len, 128, 4, 5, device="cuda")

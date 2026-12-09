@@ -5,6 +5,8 @@ way test_kernel_emulation.py mirrors the forward:
   - corner_reduce_scatter, run lane by lane, delivers the sum of partial(r)
     for r = lane & (R - 1) on every lane and calls partial in order 0..R-1,
   - corner_allreduce_sum sums one copy of the R corner values,
+  - the key side's serial h_t sum (hash_grads_to_scratch: bit-reversed
+    slots, slot_tree_sum) gives bitwise the butterfly sum it replaced,
   - the first pass, with one lane per (table, plane) for the activations,
     gives bitwise the same u, sigmoids and phi as evaluating them per plane,
   - the per-token kernels' shared-memory layouts are aligned, disjoint and
@@ -18,6 +20,7 @@ The constants and formulas below mirror race_bwd.cu and must be kept in sync.
 """
 from __future__ import annotations
 
+import numpy as np
 import pytest
 import torch
 
@@ -139,6 +142,115 @@ def test_corner_allreduce_sums_one_copy(num_planes):
     assert values == [float((1 << corners) - 1)] * 32
 
 
+def corner_tree_slot(corner: int, num_planes: int) -> int:
+    """corner_tree_slot in race_bwd.cu: the P bits of the corner reversed."""
+    return int(format(corner, f"0{num_planes}b")[::-1], 2) if num_planes else 0
+
+
+def slot_tree_sum(value, count: int, first: int = 0) -> np.float32:
+    """slot_tree_sum in race_bwd.cu: halves first, each add rounded to fp32."""
+    if count == 1:
+        return value(first)
+    return np.float32(slot_tree_sum(value, count // 2, first)
+                      + slot_tree_sum(value, count // 2, first + count // 2))
+
+
+def chain_rule_inputs(rng, num_planes: int):
+    """Weighted corner gradients over a wide exponent range, so that sums in a
+    different order round differently, and the sigmoid pair of one plane."""
+    corners = 1 << num_planes
+    weighted = (rng.standard_normal(corners) * 2.0 ** rng.integers(-12, 12, corners))
+    z = np.float32(rng.standard_normal() * 4.0)
+    e = np.float32(np.exp(-abs(z)))
+    large = np.float32(np.float32(1.0) / np.float32(1.0 + e))
+    small = np.float32(e * large)
+    prob_plus, prob_minus = (large, small) if z >= 0 else (small, large)
+    return weighted.astype(np.float32), prob_plus, prob_minus
+
+
+def corner_coefficients(prob_plus, prob_minus, num_planes: int, plane: int) -> np.ndarray:
+    """corner_coefficient for every corner, fp32."""
+    corners = np.arange(1 << num_planes)
+    plus = ((corners >> (num_planes - 1 - plane)) & 1).astype(bool)
+    return np.where(plus, np.float32(2.0) * prob_minus,
+                    np.float32(-2.0) * prob_plus).astype(np.float32)
+
+
+@pytest.mark.parametrize("num_planes", PLANE_COUNTS)
+def test_hash_grad_tree_sum_matches_butterfly(num_planes):
+    """h_t as the old kernel formed it, on 32 lanes: lane l holds the product
+    weighted[r] * c_{r,t} for r = l & (R - 1), rounded to fp32 (the SASS of
+    that version has FMUL, then FADD with the shuffled value, so no product
+    was fused into the first add), then corner_allreduce_sum. The lane
+    l * P + t sum of hash_grads_to_scratch (the weighted gradients stored at
+    their bit-reversed slots, __fmul_rn products summed by slot_tree_sum)
+    has to give the same bits for every plane."""
+    rng = np.random.default_rng(num_planes)
+    corners = 1 << num_planes
+    lanes = np.arange(32)
+    fused_differs = False
+    for _ in range(2000):
+        weighted, prob_plus, prob_minus = chain_rule_inputs(rng, num_planes)
+        for plane in range(num_planes):
+            coef = corner_coefficients(prob_plus, prob_minus, num_planes, plane)
+            products = (weighted * coef).astype(np.float32)
+            values = products[lanes & (corners - 1)]
+            offset = corners // 2
+            while offset > 0:
+                values = (values + values[lanes ^ offset]).astype(np.float32)
+                offset //= 2
+            assert (values.view(np.uint32) == values[0].view(np.uint32)).all()
+            slots = np.empty_like(weighted)
+            for r in range(corners):
+                slots[corner_tree_slot(r, num_planes)] = weighted[r]
+
+            def slot_product(slot):
+                r = corner_tree_slot(slot, num_planes)
+                return np.float32(slots[slot] * coef[r])
+
+            tree = slot_tree_sum(slot_product, corners)
+            assert np.float32(tree).view(np.uint32) == values[0].view(np.uint32)
+            if corners >= 4:
+                # Sensitivity: an fma in the first butterfly level (exact
+                # product plus the partner's rounded product, emulated in
+                # fp64) would change the bits for some inputs, so matching
+                # the unfused SASS is what makes the two equal.
+                exact = weighted.astype(np.float64) * coef.astype(np.float64)
+                partner = (lanes ^ (corners // 2)) & (corners - 1)
+                first = (exact[lanes & (corners - 1)] + products[partner]).astype(np.float32)
+                offset = corners // 4
+                while offset > 0:
+                    first = (first + first[lanes ^ offset]).astype(np.float32)
+                    offset //= 2
+                fused_differs |= first[0].view(np.uint32) != values[0].view(np.uint32)
+    if corners >= 4:
+        assert fused_differs
+
+
+@pytest.mark.parametrize("num_planes", PLANE_COUNTS)
+def test_slot_tree_sum_pairing(num_planes):
+    # Symbolic: the halving tree over bit-reversed slots joins exactly the
+    # corners the butterfly joins, level by level.
+    corners = 1 << num_planes
+
+    def slot_tree(count, first):
+        if count == 1:
+            return corner_tree_slot(first, num_planes)
+        return (slot_tree(count // 2, first), slot_tree(count // 2, first + count // 2))
+
+    butterfly = list(range(corners))
+    for offset in [corners >> k for k in range(1, num_planes + 1)]:
+        butterfly = [(butterfly[i], butterfly[i ^ offset]) for i in range(corners)]
+
+    def canon(node):
+        if isinstance(node, int):
+            return node
+        return tuple(sorted((canon(node[0]), canon(node[1])), key=repr))
+
+    assert canon(slot_tree(corners, 0)) == canon(butterfly[0])
+    assert sorted(corner_tree_slot(r, num_planes) for r in range(corners)) == list(range(corners))
+
+
 # ---------------------------------------------------------------------------
 # Layouts
 # ---------------------------------------------------------------------------
@@ -146,7 +258,7 @@ def test_corner_allreduce_sums_one_copy(num_planes):
 
 def token_scratch_fields(num_planes: int, with_corner_grads: bool) -> list[tuple[int, int]]:
     """(size, floats used) of each field of one table's TokenScratch block, in
-    order: probs, hash, grad_z, corner_grads."""
+    order: probs, hash, plane_grads, corner_grads."""
     corners = 1 << num_planes
     used = [corners, 3 * num_planes, num_planes] + ([corners] if with_corner_grads else [])
     return [(round_up4(n), n) for n in used]
@@ -247,7 +359,7 @@ def soft_hash_fp32(x: torch.Tensor, W: torch.Tensor, beta: float):
 
 
 def hash_grad_fp32(weighted, u, prob_plus, prob_minus, W, beta: float):
-    """hash_grad_to_scratch and projection_grads_to_row in fp32.
+    """hash_grads_to_scratch and projection_grads_to_row in fp32.
 
     Args:
         weighted: [BH, N, L, R], phi * dphi. u, prob_plus, prob_minus: [BH, N, L, P].
