@@ -71,6 +71,8 @@ using detail::round_up4;
 using detail::token_row_offset;
 
 constexpr int kReduceFanIn = 8;
+// Tokens a query_kernel warp handles per loop step.
+constexpr int kQueryPairTokens = 2;
 constexpr int kMaxReduceBlocks = 1 << 15;
 // Token indices are int; tile_begin + tile size must not overflow.
 constexpr int kMaxSeqLen =
@@ -120,6 +122,7 @@ __global__ void __launch_bounds__(kThreads)
 // Dynamic shared memory of the query kernel, in floats. B needs no padding
 // here: it is only read row-wise (lane-contiguous float4/float2), which is
 // conflict-free. Regions are rounded to 4 floats to keep vector alignment.
+// Each warp owns kQueryPairTokens probs slots of probs_stride floats.
 template <int D, int P>
 struct QuerySmem {
     static constexpr int kCorners = Dims<D, P>::kCorners;
@@ -135,12 +138,124 @@ struct QuerySmem {
         return planes(num_tables) + num_tables * P * D;
     }
     __host__ __device__ static int total_floats(int num_tables, int warps) {
-        return probs(num_tables) + warps * probs_stride(num_tables);
+        return probs(num_tables) + warps * kQueryPairTokens * probs_stride(num_tables);
     }
 };
 
+// Hashes one query row: writes phi of every (table, corner) to probs_s and
+// returns this lane's share of Den. Lane table * P + t keeps u_t of that
+// table, so one tanhf and one sigmoid pair per lane cover all L * P planes.
+template <int D, int P>
+__device__ __forceinline__ float hash_query(const float (&query)[Dims<D, P>::kVec],
+                                            const float* planes_s, const float* mass_s,
+                                            float beta, float* probs_s, int num_tables,
+                                            int lane) {
+    constexpr int kCorners = Dims<D, P>::kCorners;
+    float projection = 0.0f;
+    for (int table = 0; table < num_tables; ++table) {
+#pragma unroll
+        for (int t = 0; t < P; ++t) {
+            const int plane = table * P + t;
+            const float u = plane_projection<D>(query, planes_s + plane * D, lane);
+            if (lane == plane) projection = u;
+        }
+    }
+    float prob_plus;
+    float prob_minus;
+    sigmoid_pair(2.0f * beta * tanhf(projection), prob_plus, prob_minus);
+
+    // Lane r computes phi_l[r] for every table and its share of Den.
+    float den_partial = 0.0f;
+    for (int table = 0; table < num_tables; ++table) {
+        const float phi = corner_probability_from_lanes<P>(prob_plus, prob_minus, table * P, lane);
+        if (lane < kCorners) {
+            probs_s[table * kCorners + lane] = phi;
+            den_partial = fmaf(phi, mass_s[table * kCorners + lane], den_partial);
+        }
+    }
+    return den_partial;
+}
+
+// One warp computes the outputs of kTokens query rows. Each bucket row load
+// is shared by the tokens, and phi is read kGroup corners at a time, but
+// every token still accumulates its numerator in (table, corner) order, so
+// its result does not depend on kTokens.
+template <int D, int P, int kTokens>
+__device__ __forceinline__ void query_rows(const bf16* __restrict__ queries,
+                                           const float* buckets_s, const float* mass_s,
+                                           const float* planes_s, float* probs_s,
+                                           int probs_stride, float beta,
+                                           bf16* __restrict__ out, const size_t (&row)[kTokens],
+                                           int num_tables, int lane) {
+    constexpr int kCorners = Dims<D, P>::kCorners;
+    constexpr int kVec = Dims<D, P>::kVec;
+    constexpr int kBucketFloats = kCorners * D;
+    constexpr int kGroup = kCorners < 4 ? kCorners : 4;
+
+    float den_partial[kTokens];
+#pragma unroll
+    for (int t = 0; t < kTokens; ++t) {
+        float query[kVec];
+        load_bf16_vec<kVec>(queries + row[t], query);
+        den_partial[t] = hash_query<D, P>(query, planes_s, mass_s, beta,
+                                          probs_s + t * probs_stride, num_tables, lane);
+    }
+    __syncwarp();
+
+    // Lane owns output columns [lane * kVec, lane * kVec + kVec).
+    float numer[kTokens][kVec];
+#pragma unroll
+    for (int t = 0; t < kTokens; ++t) {
+#pragma unroll
+        for (int j = 0; j < kVec; ++j) numer[t][j] = 0.0f;
+    }
+    // Unrolling the table loop spills the 512-thread image (64 registers).
+#pragma unroll 1
+    for (int table = 0; table < num_tables; ++table) {
+        const float* table_buckets = buckets_s + table * kBucketFloats + lane * kVec;
+#pragma unroll
+        for (int r0 = 0; r0 < kCorners; r0 += kGroup) {
+            // table * kCorners + r0 is a multiple of kGroup and probs_stride
+            // of 4, so this is an aligned float4 (float2 at P = 1) broadcast.
+            float phi[kTokens][kGroup];
+#pragma unroll
+            for (int t = 0; t < kTokens; ++t) {
+                load_f32_vec<kGroup>(probs_s + t * probs_stride + table * kCorners + r0, phi[t]);
+            }
+#pragma unroll
+            for (int r = 0; r < kGroup; ++r) {
+                float bucket[kVec];
+                load_f32_vec<kVec>(table_buckets + (r0 + r) * D, bucket);
+#pragma unroll
+                for (int t = 0; t < kTokens; ++t) {
+#pragma unroll
+                    for (int j = 0; j < kVec; ++j) {
+                        numer[t][j] = fmaf(phi[t][r], bucket[j], numer[t][j]);
+                    }
+                }
+            }
+        }
+    }
+
+    // Den > 0 in exact arithmetic; it is 0 only after fp32 underflow, when
+    // the query's buckets hold no key mass. Such rows output 0. NaN in Den
+    // propagates instead of being masked.
+#pragma unroll
+    for (int t = 0; t < kTokens; ++t) {
+        const float den = warp_allreduce_sum(den_partial[t]);
+        const float inv_den = den == 0.0f ? 0.0f : 1.0f / den;
+        float result[kVec];
+#pragma unroll
+        for (int j = 0; j < kVec; ++j) result[j] = numer[t][j] * inv_den;
+        store_bf16_vec<kVec>(out + row[t], result);
+    }
+    __syncwarp();  // probs_s is rewritten by the next rows
+}
+
 // Grid: x = query tiles of tile_tokens, y = batch_heads. Block: kBlockThreads
-// (256 or 512), one warp per token. `totals` is workspace tile 0. The block
+// (256 or 512). Each warp handles tokens in pairs (token, token + warps), so
+// one bucket row load serves two tokens; a pair whose second token is past
+// the tile runs the one-token path. `totals` is workspace tile 0. The block
 // size is a template parameter so that each size gets its own register
 // budget. Under a plain 512-thread bound ptxas targets 40 registers and
 // spills on sm_89 and sm_90; asking for 2 resident CTAs caps it at 64
@@ -167,7 +282,9 @@ __global__ void __launch_bounds__(kBlockThreads, kBlockThreads == kMaxQueryThrea
     const int bh = blockIdx.y;
     const int warp = threadIdx.x / kWarpSize;
     const int lane = threadIdx.x % kWarpSize;
-    float* probs_s = smem + Layout::probs(num_tables) + warp * Layout::probs_stride(num_tables);
+    const int probs_stride = Layout::probs_stride(num_tables);
+    float* probs_s =  // [kQueryPairTokens][probs_stride]
+        smem + Layout::probs(num_tables) + warp * kQueryPairTokens * probs_stride;
 
     // The L slices of this head are contiguous in the workspace (bh-major).
     const float* head_totals = totals + static_cast<size_t>(bh) * num_tables * kSliceFloats;
@@ -190,64 +307,20 @@ __global__ void __launch_bounds__(kBlockThreads, kBlockThreads == kMaxQueryThrea
 
     // Warp-uniform loop: only __syncwarp inside, no block barriers. A tile
     // with fewer tokens than warps leaves the extra warps idle.
-    for (int token = tile_begin + warp; token < tile_end; token += kBlockWarps) {
-        const size_t row = token_row_offset(bh, token, seq_len, D) + lane * kVec;
-        float query[kVec];
-        load_bf16_vec<kVec>(queries + row, query);
-
-        // Lane table * P + t keeps u_t of that table, so one tanhf and one
-        // sigmoid pair per lane cover all L * P planes.
-        float projection = 0.0f;
-        for (int table = 0; table < num_tables; ++table) {
-#pragma unroll
-            for (int t = 0; t < P; ++t) {
-                const int plane = table * P + t;
-                const float u = plane_projection<D>(query, planes_s + plane * D, lane);
-                if (lane == plane) projection = u;
-            }
+    for (int token = tile_begin + warp; token < tile_end;
+         token += kQueryPairTokens * kBlockWarps) {
+        const size_t first = token_row_offset(bh, token, seq_len, D) + lane * kVec;
+        const int second = token + kBlockWarps;
+        if (second < tile_end) {
+            const size_t rows[2] = {first,
+                                    token_row_offset(bh, second, seq_len, D) + lane * kVec};
+            query_rows<D, P, 2>(queries, buckets_s, mass_s, planes_s, probs_s, probs_stride, beta,
+                                out, rows, num_tables, lane);
+        } else {
+            const size_t rows[1] = {first};
+            query_rows<D, P, 1>(queries, buckets_s, mass_s, planes_s, probs_s, probs_stride, beta,
+                                out, rows, num_tables, lane);
         }
-        float prob_plus;
-        float prob_minus;
-        sigmoid_pair(2.0f * beta * tanhf(projection), prob_plus, prob_minus);
-
-        // Lane r computes phi_l[r] for every table and its share of Den.
-        float den_partial = 0.0f;
-        for (int table = 0; table < num_tables; ++table) {
-            const float phi =
-                corner_probability_from_lanes<P>(prob_plus, prob_minus, table * P, lane);
-            if (lane < kCorners) {
-                probs_s[table * kCorners + lane] = phi;
-                den_partial = fmaf(phi, mass_s[table * kCorners + lane], den_partial);
-            }
-        }
-        __syncwarp();
-
-        // Lane owns output columns [lane * kVec, lane * kVec + kVec).
-        float numer[kVec];
-#pragma unroll
-        for (int j = 0; j < kVec; ++j) numer[j] = 0.0f;
-        for (int table = 0; table < num_tables; ++table) {
-            const float* table_buckets = buckets_s + table * kBucketFloats + lane * kVec;
-#pragma unroll
-            for (int r = 0; r < kCorners; ++r) {
-                const float phi = probs_s[table * kCorners + r];
-                float bucket[kVec];
-                load_f32_vec<kVec>(table_buckets + r * D, bucket);
-#pragma unroll
-                for (int j = 0; j < kVec; ++j) numer[j] = fmaf(phi, bucket[j], numer[j]);
-            }
-        }
-
-        // Den > 0 in exact arithmetic; it is 0 only after fp32 underflow, when
-        // the query's buckets hold no key mass. Such rows output 0. NaN in Den
-        // propagates instead of being masked.
-        const float den = warp_allreduce_sum(den_partial);
-        const float inv_den = den == 0.0f ? 0.0f : 1.0f / den;
-        float result[kVec];
-#pragma unroll
-        for (int j = 0; j < kVec; ++j) result[j] = numer[j] * inv_den;
-        store_bf16_vec<kVec>(out + row, result);
-        __syncwarp();  // probs_s is rewritten by the next token
     }
 }
 
@@ -264,7 +337,7 @@ cudaError_t dispatch_query_threads(int threads, Fn&& fn) {
     return fn(std::integral_constant<int, kThreads>{});
 }
 
-// Worst case (L = 4, P = 5, D = 128, 512 threads) is ~84 KB, above the
+// Worst case (L = 4, P = 5, D = 128, 512 threads) is ~91 KB, above the
 // 48 KB default, so larger configurations opt in. The attribute is per
 // device, so it is set on every call rather than cached, and it must be set
 // before an occupancy query.

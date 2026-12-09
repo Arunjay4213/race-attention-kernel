@@ -144,8 +144,10 @@ The kernels in `src/noncausal/kernels/` follow this design with these difference
 - Lane r computes φ[r] directly as a P-term product (lanes in parallel) instead of one thread building all R values with a product tree.
   The projections are warp-wide dot products that every lane receives; lane j then evaluates tanh and the sigmoid pair of plane j once per token, and the pairs are shuffled to the corner lanes.
   The query kernel gives lane l·P + t to plane t of table l (at most 20 lanes), and the bucket build gives lane i·P + t to plane t of the warp's i-th staged token (at most 10 lanes).
-- The query kernel uses grid (⌈N/tile⌉, B·H) with one warp per query token and 256 or 512 threads per CTA.
-  It loads the final A, B and all planes into dynamic shared memory (up to 84 KB with 512 threads, opted in above 48 KB).
+- The query kernel uses grid (⌈N/tile⌉, B·H) with 256 or 512 threads per CTA.
+  Each warp handles two query tokens per step, token and token + warps: it hashes both into its own two phi slots, then reads each bucket row once for both and phi four corners at a time.
+  Each token's numerator is still the same fmaf sequence in (table, corner) order, so the output does not change; a last pair whose second token is past the tile runs alone.
+  It loads the final A, B and all planes into dynamic shared memory (up to 91 KB with 512 threads, opted in above 48 KB).
   The host picks the block size with more resident threads per SM (ties go to 256), then the largest tile in {1024, 512, 256} whose grid still gives every resident CTA slot of the GPU (SMs × CTAs per SM) a CTA, else 256.
   Large N keeps 1024; small N or few heads get smaller tiles so the whole GPU works on the query pass.
   The choice is cached per device.

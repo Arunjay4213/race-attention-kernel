@@ -225,7 +225,9 @@ def test_rejects_invalid_inputs(race, tensor_cores):
 
 
 QUERY_TILES = [32, 128, 256, 512, 1024]
-QUERY_LAUNCH_SEQ_LENS = [1, 31, 1023, 1025, 2**11 + 7, 2**14, 2**15 + 513]
+# 33, 41 and 49 are tile + 1, tile + 8 + 1 and tile + 16 + 1 at tile 32, so the
+# last warp pair of the fp32 query kernel has no second token.
+QUERY_LAUNCH_SEQ_LENS = [1, 31, 33, 41, 49, 1023, 1025, 2**11 + 7, 2**14, 2**15 + 513]
 QUERY_LAUNCH_SHAPES = [  # (batch, heads, head_dim, L, P)
     (1, 1, 128, 2, 2),
     (1, 1, 128, 4, 4),
@@ -254,6 +256,21 @@ def test_query_launch_shape_is_bitwise_invisible(race, tensor_cores, seq_len, sh
         assert torch.equal(run(tile_tokens, threads), expected), (tile_tokens, threads)
     for threads in thread_counts:
         assert torch.equal(run(0, threads), expected), threads
+
+
+@pytest.mark.parametrize("threads", [256, 512])
+@pytest.mark.parametrize("tile_tokens", [32, 256])
+@pytest.mark.parametrize("seq_len_past_tile", [1, 9, 17])
+def test_query_pair_tails_match_reference(race, tile_tokens, threads, seq_len_past_tile):
+    # fp32 query kernel: a warp handles (token, token + warps) together, and
+    # a last pair past the tile end runs alone. Covers N = 1, tile + 1 and
+    # tile + warps + 1 for 8 and 16 warps.
+    for seq_len in (1, tile_tokens + seq_len_past_tile):
+        q, k, v, W = make_bf16_inputs(case_seed(seq_len, tile_tokens, threads), 1, 2, seq_len,
+                                      128, 3, 3, device="cuda")
+        out = race.forward(q, k, v, W, torch.tensor(BETA, device="cuda"),
+                           query_tile_tokens=tile_tokens, query_threads=threads)
+        check_output(race, out, q, k, v, W, BETA, False)
 
 
 def test_rejects_invalid_query_launch(race, tensor_cores):

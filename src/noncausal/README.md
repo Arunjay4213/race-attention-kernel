@@ -61,7 +61,7 @@ The binding's functions are not differentiable; `ops.race_attention` is.
    Warps stage 16 tokens at a time (φ and v in double-buffered shared memory), then each thread folds the stage into the (r, c) slots of B it owns in registers.
 2. `tree_reduce_pass_kernel`: sums the per-tile partials in place, 8 tiles per launch with a fixed pairwise tree, ⌈log₈(tiles)⌉ launches.
    The order depends only on N, so results are bitwise reproducible.
-3. `query_kernel`: grid (⌈N/tile⌉, B·H), 256 or 512 threads; loads the final A, B and all planes into dynamic shared memory (up to 84 KB, opted in above 48 KB), one warp per query token, one reciprocal per token, bf16 store.
+3. `query_kernel`: grid (⌈N/tile⌉, B·H), 256 or 512 threads; loads the final A, B and all planes into dynamic shared memory (up to 91 KB, opted in above 48 KB), one warp per pair of query tokens (token, token + warps) so each bucket row load serves both, one reciprocal per token, bf16 store.
    `race_query` picks the block size with more resident threads per SM, then the largest tile in {1024, 512, 256} that still gives every resident CTA slot of the GPU a CTA (1024 at large N), and caches the choice per device.
    The output is bitwise the same for every tile and block size; `forward(..., query_tile_tokens=, query_threads=)` forces them for tests.
 

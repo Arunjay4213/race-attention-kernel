@@ -6,7 +6,8 @@ of kernels/race_fwd.cu that can be checked without one:
   - the stage slots cover every token of a tile once,
   - the fan-in-8 reduce schedule adds every tile exactly once, for any count,
   - the query kernel's shared-memory regions are aligned, disjoint and fit
-    the smallest opt-in limit of the supported GPUs,
+    the smallest opt-in limit of the supported GPUs, its warps' token pairs
+    cover every token once, and its phi vector reads are aligned,
   - the hash's lane placement (one lane per (token, table, plane) evaluates
     tanh and the sigmoid pair, then the pairs are shuffled to the corner
     lanes) gives bitwise the same phi as evaluating every plane in place,
@@ -48,6 +49,7 @@ SM89_MAX_DYNAMIC_SMEM_BYTES = 99 * 1024  # smallest opt-in limit among sm_80/89/
 # [32, 1024], 256 or 512 threads.
 QUERY_TILES = [32, 64, 128, 256, 512, 1024]
 QUERY_WARPS = [8, 16]
+QUERY_PAIR_TOKENS = 2  # kQueryPairTokens: tokens a query_kernel warp handles per step
 
 HEAD_DIMS = [64, 128]
 PLANE_COUNTS = [1, 2, 3, 4, 5]
@@ -154,7 +156,7 @@ def query_smem_regions(
     buckets = (0, num_tables * corners * head_dim)
     mass = (buckets[1], num_tables * corners)
     planes = (mass[0] + round_up4(mass[1]), num_tables * num_planes * head_dim)
-    probs = (planes[0] + planes[1], warps * round_up4(num_tables * corners))
+    probs = (planes[0] + planes[1], warps * QUERY_PAIR_TOKENS * round_up4(num_tables * corners))
     return [buckets, mass, planes, probs]
 
 
@@ -173,14 +175,20 @@ def test_query_smem_layout(head_dim, num_planes, num_tables, warps):
 
 
 def query_token_owners(seq_len: int, tile_tokens: int, warps: int) -> list[list[tuple]]:
-    """(CTA, warp, step) that handles each token, mirroring query_kernel's loops."""
+    """(CTA, warp, step, slot, pair size) that handles each token, mirroring query_kernel's loops."""
     owners: list[list[tuple]] = [[] for _ in range(seq_len)]
     for cta in range(-(-seq_len // tile_tokens)):
         tile_begin = cta * tile_tokens
         tile_end = min(seq_len, tile_begin + tile_tokens)
         for warp in range(warps):
-            for step, token in enumerate(range(tile_begin + warp, tile_end, warps)):
-                owners[token].append((cta, warp, step))
+            starts = range(tile_begin + warp, tile_end, QUERY_PAIR_TOKENS * warps)
+            for step, token in enumerate(starts):
+                second = token + warps
+                if second < tile_end:
+                    owners[token].append((cta, warp, step, 0, 2))
+                    owners[second].append((cta, warp, step, 1, 2))
+                else:
+                    owners[token].append((cta, warp, step, 0, 1))
     return owners
 
 
@@ -192,8 +200,47 @@ def test_query_tokens_covered_once(tile_tokens, warps, seq_len):
     # handled by exactly one warp, and never by a CTA outside its tile.
     owners = query_token_owners(seq_len, tile_tokens, warps)
     assert all(len(o) == 1 for o in owners)
-    for token, ((cta, _, _),) in enumerate(owners):
+    for token, ((cta, _, _, _, _),) in enumerate(owners):
         assert cta == token // tile_tokens
+
+
+@pytest.mark.parametrize("tile_tokens", QUERY_TILES)
+@pytest.mark.parametrize("warps", QUERY_WARPS)
+def test_query_pair_tails(tile_tokens, warps):
+    # A warp pairs (token, token + warps). Only the last step of a warp in the
+    # last tile can be a single token, and that happens exactly when the
+    # pair's second token is past the tile end.
+    for seq_len in sorted({1, warps - 1, warps, warps + 1, 2 * warps - 1, 2 * warps + 1,
+                           tile_tokens - 1, tile_tokens, tile_tokens + 1,
+                           tile_tokens + warps + 1, 3 * tile_tokens + 2 * warps - 1} - {0}):
+        owners = query_token_owners(seq_len, tile_tokens, warps)
+        assert all(len(o) == 1 for o in owners), seq_len
+        last_tile = (seq_len - 1) // tile_tokens
+        for token, ((cta, warp, step, slot, size),) in enumerate(owners):
+            tile_begin = cta * tile_tokens
+            tile_end = min(seq_len, tile_begin + tile_tokens)
+            assert token == tile_begin + warp + step * QUERY_PAIR_TOKENS * warps + slot * warps
+            if size == 1:
+                assert cta == last_tile and token + warps >= tile_end, (seq_len, token)
+            else:
+                partner = token + warps if slot == 0 else token - warps
+                assert owners[partner][0][:3] == (cta, warp, step)
+
+
+@pytest.mark.parametrize("num_planes", PLANE_COUNTS)
+@pytest.mark.parametrize("num_tables", [1, 2, 3, 4])
+def test_query_phi_vector_reads_are_aligned(num_planes, num_tables):
+    # The numerator reads phi of min(4, R) corners at once: float4, or float2
+    # at P = 1. Each slot starts at a multiple of 4 floats past an aligned
+    # region, so every read start must be a multiple of the read width.
+    corners = 1 << num_planes
+    group = min(4, corners)
+    stride = (num_tables * corners + 3) & ~3
+    for slot in range(QUERY_PAIR_TOKENS):
+        for table in range(num_tables):
+            for first in range(0, corners, group):
+                assert (slot * stride + table * corners + first) % group == 0
+                assert first + group <= corners
 
 
 def butterfly_sum(x: torch.Tensor) -> torch.Tensor:
