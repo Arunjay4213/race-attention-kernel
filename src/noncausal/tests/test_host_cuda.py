@@ -112,6 +112,17 @@ def test_float_beta_training_step_does_not_sync(ops):
         out.backward(grad_o)
 
 
+def test_out_of_range_float_beta_becomes_inf(ops):
+    # 1e40 does not fit fp32. It must round to inf, as it does in a CPU fp32
+    # tensor, and not raise. The outputs may hold NaN, so compare their bits.
+    q, k, v, W = make_bf16_inputs(41, 1, 2, 700, 64, 2, 3, device="cuda")
+    q.requires_grad_()
+    out = ops.race_attention(q, k, v, W, 1e40)
+    assert out.grad_fn.saved_tensors[4].item() == float("inf")
+    expected = ops.race_attention(q, k, v, W, torch.tensor(1e40, dtype=torch.float32))
+    assert torch.equal(out.detach().view(torch.int16), expected.detach().view(torch.int16))
+
+
 def test_beta_grad_is_written_by_the_kernel(race):
     # The binding allocates d beta without initializing it; the beta reduce
     # must write it. Freeing NaN-filled blocks first makes a missed write show.

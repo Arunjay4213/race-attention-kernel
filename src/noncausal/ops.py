@@ -93,7 +93,10 @@ def race_attention(
     if W.requires_grad:
         raise ValueError("W is a fixed random buffer and has no gradient; pass W.detach()")
     if not isinstance(beta, torch.Tensor):
-        # Made on q's device by a fill kernel: a CPU scalar would have to be
-        # copied over, and that copy waits for the stream to drain.
-        beta = torch.full((), float(beta), dtype=torch.float32, device=q.device)
+        # Rounded to fp32 on the host, where a value out of range becomes inf
+        # (torch.full raises on one). The scalar is then made on q's device by
+        # a fill kernel: a CPU scalar would have to be copied over, and that
+        # copy waits for the stream to drain.
+        value = torch.tensor(float(beta), dtype=torch.float32).item()
+        beta = torch.full((), value, dtype=torch.float32, device=q.device)
     return RaceAttentionFunction.apply(q, k, v, W, beta, tensor_cores)
