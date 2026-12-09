@@ -301,11 +301,15 @@ cudaError_t auto_query_threads(int num_tables, int& threads, int& slots) {
     err = cache.get(device, num_tables - 1, packed, [&](int& value) {
         int small_slots = 0;
         int large_slots = 0;
-        cudaError_t e = query_slots<D, P>(device, num_tables, kThreads, small_slots);
-        if (e == cudaSuccess) {
-            e = query_slots<D, P>(device, num_tables, kMaxQueryThreads, large_slots);
-        }
+        const cudaError_t e = query_slots<D, P>(device, num_tables, kThreads, small_slots);
         if (e != cudaSuccess) return e;
+        // The 512-thread image needs more shared memory. On a device whose
+        // opt-in limit is too small for it, fall back to 256 threads instead
+        // of failing, and clear the error so the launch check does not see it.
+        if (query_slots<D, P>(device, num_tables, kMaxQueryThreads, large_slots) != cudaSuccess) {
+            cudaGetLastError();
+            large_slots = 0;
+        }
         const bool large = large_slots * kMaxQueryThreads > small_slots * kThreads;
         const int best = large ? large_slots : small_slots;
         if (best == 0) return cudaErrorInvalidConfiguration;
