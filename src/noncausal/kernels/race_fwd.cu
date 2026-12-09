@@ -17,7 +17,8 @@
 //      one launch per level, in place. The summation order depends only on
 //      the tile count, so results are bitwise reproducible.
 //   3. query_kernel: one CTA per (query tile, head). Loads the final A, B and
-//      all planes into shared memory once, then one warp per query token.
+//      all planes into shared memory once, then one warp per pair of query
+//      tokens.
 //
 // Precision: bf16 in and out, fp32 everywhere in between, accurate tanhf and
 // expf. No atomics anywhere.
@@ -56,12 +57,12 @@ using detail::bucket_build_kernel;
 using detail::ceil_div;
 using detail::Dims;
 using detail::dispatch_shape;
+using detail::fit_query_tile;
+using detail::is_valid_query_launch;
 using detail::kDefaultDynamicSmemBytes;
 using detail::kMaxGridY;
 using detail::kMaxPlanes;
 using detail::kMaxTables;
-using detail::fit_query_tile;
-using detail::is_valid_query_launch;
 using detail::kThreads;
 using detail::kWarps;
 using detail::PerDeviceCache;
