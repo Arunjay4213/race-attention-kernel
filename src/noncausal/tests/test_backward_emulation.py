@@ -193,8 +193,6 @@ def test_per_token_kernel_smem_layout(head_dim, num_planes, num_tables, with_cor
     assert regions[-1][0] + fields[-1][0] == launcher_floats
     static_bytes = 4 * WARPS  # warp_beta_s
     total_bytes = 4 * launcher_floats + static_bytes
-    # Every supported shape fit the smallest opt-in limit with the earlier
-    # field-major scratch, and still does.
     assert total_bytes <= SM89_MAX_DYNAMIC_SMEM_BYTES
 
 
@@ -300,7 +298,9 @@ def hash_lanes_fp32(x: torch.Tensor, W: torch.Tensor, beta: float, tables_per_ca
         prob_plus, prob_minus = sigmoid_pair_fp32(2.0 * beta * projection)
         for lane in range(tables * num_planes):
             table, t = divmod(lane, num_planes)
-            hash_s[first + table, :, t] = torch.stack([projection[lane], prob_plus[lane], prob_minus[lane]])
+            hash_s[first + table, :, t] = torch.stack(
+                [projection[lane], prob_plus[lane], prob_minus[lane]]
+            )
         for table in range(first, first + tables):
             for lane in range(32):
                 corner = lane & (corners - 1)

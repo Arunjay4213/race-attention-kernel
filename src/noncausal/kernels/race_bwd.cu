@@ -109,7 +109,8 @@ struct TotalsSmem {
 // later passes read them:
 //   probs        [R]     phi_l[r], written by lanes 0..R-1
 //   hash         [3][P]  u_t, sigmoid(2 beta u_t), sigmoid(-2 beta u_t),
-//                        written by lane l * P + t
+//                        written by lane l * P + t (lane t where the tables
+//                        are hashed one at a time, kHashOneTableAtATime)
 //   grad_z       [P]     dL/dz_{l,t} for z = w_{l,t} . x, written by lanes 0..P-1
 //   corner_grads [R]     y_l[r] = B_l[r] . g (query side only)
 // The field offsets are compile-time constants and a table's block is one
@@ -166,11 +167,11 @@ __device__ __forceinline__ void sigmoid_pair_no_call(float z, float& prob_plus,
 // forward's hash and stores u, the sigmoids and phi into the warp's scratch.
 // The dot products and butterflies run plane by plane as in the forward, and
 // lane table * P + t keeps the sum of plane t of `table`. One tanhf and one
-// sigmoid pair per lane then cover all L * P <= 32 planes at once, where
-// every lane used to evaluate them for every plane. u is bitwise the
-// forward's and, with the reciprocal in the sigmoids, phi agrees to a few
-// ulp: it is the same product in the same plane order, read back from the
-// scratch after the __syncwarp.
+// sigmoid pair per lane then cover all L * P <= 32 planes at once; evaluating
+// them plane by plane would repeat the same value in all 32 lanes. u is
+// bitwise the forward's and, with the reciprocal in the sigmoids, phi agrees
+// to a few ulp: it is the same product in the same plane order, read back
+// from the scratch after the __syncwarp.
 template <int D, int P, typename Scratch>
 __device__ __forceinline__ void hash_planes_to_scratch(const float (&row)[D / kWarpSize],
                                                        const float* planes_s, float beta,
