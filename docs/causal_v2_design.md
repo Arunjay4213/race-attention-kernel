@@ -255,9 +255,10 @@ Three ways to run it (T = 2M, N = 8, config A with T_blk = 2048: 1,024 tiles per
 
 Why a sequential walk over tiles is fine: the parallelism is already large across the S·(d+1) elements of each record, so the tile axis only has to be walked once, in order.
 The loads for later tiles do not depend on the running sum, so unrolling the tile loop by 32 keeps up to 32 loads in flight per thread.
-At an unroll of 8 that would be 33,280 × 8 × 4 B ≈ 1.06 MB in flight, close to the ~1.1 MB that Little's law asks for on A100 (1555 GB/s × ~700 ns latency).
-In practice it was not: H100 ncu at 256 tiles showed K2 at 15% of DRAM bandwidth and 3.8% SM use, stalled on 32 dependent rounds of 8 loads, because the few hundred CTAs leave most warp slots empty.
+The first version unrolled by 8: 33,280 × 8 × 4 B ≈ 1.06 MB in flight, close to the ~1.1 MB that Little's law asks for on A100 (1555 GB/s × ~700 ns latency).
+That was not enough: H100 ncu at 256 tiles showed K2 at 15% of DRAM bandwidth and 3.8% SM use, with 13% of the warp slots active (130 CTAs) and every thread waiting on 32 dependent rounds of 8 loads.
 The kernel therefore unrolls by 32 (8 rounds at 256 tiles); the adds stay in tile order, so the results are the same bits.
+The cost is 128 registers per thread instead of 47, so an SM holds 2 scan CTAs instead of 5: config A's 130 CTAs still fit at once on A100, H100 and L40S, but config B's 516 run in 3 waves on A100 and 2 on H100.
 If Nsight still shows K2 below ~70% of bandwidth, switch to float4 loads (4 elements per thread).
 Grid: x over record elements in groups of 256 (one element per thread, covering the S·d elements of ws_B and the S elements of ws_A), y over streams.
 Fallback if N·S·d is small and T huge (for example N = 1): split the tile axis into G groups, scan each group, then add fixed group offsets; still a fixed order, still deterministic.

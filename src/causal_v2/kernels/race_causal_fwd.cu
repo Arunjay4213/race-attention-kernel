@@ -93,7 +93,8 @@ static_assert(kGridSide * kGridSide == kThreads, "K3 assumes a 16 x 16 thread gr
 // loads are in flight per thread (plan section 5, Little's law). K2 has only
 // tile_floats / 256 CTAs, too few to hide DRAM latency with occupancy: at 8,
 // H100 ncu showed 256 tiles taking 32 dependent load rounds at 15% DRAM
-// bandwidth. 32 cuts that to 8 rounds and still has no spills.
+// bandwidth. 32 cuts that to 8 rounds. It takes 128 registers, so an SM
+// holds 2 scan CTAs, and has no spills.
 constexpr int kScanUnroll = 32;
 
 // ---------------------------------------------------------------------------

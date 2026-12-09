@@ -23,7 +23,8 @@ the default). Each (configuration, T) row is repeated for every length that
 is a positive multiple of the variant's sub-chunk C and not longer than T
 rounded up to C; T_blk shows the length used and a * marks the automatic one.
 Several lengths are timed interleaved, one run of each in turn, so slow
-clock or power drift during the runs affects all of them alike.
+clock or power drift during the runs affects all of them alike; the peak
+memory of each is then taken over its warmup runs.
 
 Usage: python bench/bench_causal.py [--variant v2a|v2b] [--min-log2 14] [--max-log2 21]
        [--baseline-max-log2 21] [--skip-baseline] [--tile-tokens 0,64,128]
