@@ -82,22 +82,19 @@ inline int ceil_div(int a, int b) { return (a + b - 1) / b; }
 // uses it. Output never depends on the shape: a token's result depends only
 // on its own query row and the reduced totals.
 constexpr int kMinQueryTileTokens = 32;
-constexpr int kMaxQueryThreads = 512;
 
-inline bool is_valid_query_launch(const QueryLaunch& launch, bool tensor_cores) {
+inline bool is_valid_query_launch(const QueryLaunch& launch) {
     const int tile = launch.tile_tokens;
-    const bool tile_ok = tile == 0 || (tile >= kMinQueryTileTokens && tile <= kQueryTileTokens &&
-                                       (tile & (tile - 1)) == 0);
-    const bool threads_ok = launch.threads == 0 || launch.threads == kThreads ||
-                            (!tensor_cores && launch.threads == kMaxQueryThreads);
-    return tile_ok && threads_ok;
+    return tile == 0 || (tile >= kMinQueryTileTokens && tile <= kQueryTileTokens &&
+                         (tile & (tile - 1)) == 0);
 }
 
 // Largest tile in {1024, 512, 256} whose grid still gives every resident CTA
 // slot of the GPU (SMs * CTAs per SM) a CTA, else 256. Large N keeps 1024.
 inline int fit_query_tile(const ForwardShape& shape, int slots) {
     for (int tile = kQueryTileTokens; tile > 256; tile /= 2) {
-        const int64_t ctas = static_cast<int64_t>(ceil_div(shape.seq_len, tile)) * shape.batch_heads;
+        const int64_t ctas =
+            static_cast<int64_t>(ceil_div(shape.seq_len, tile)) * shape.batch_heads;
         if (ctas >= slots) return tile;
     }
     return 256;

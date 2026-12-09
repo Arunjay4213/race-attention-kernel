@@ -45,10 +45,8 @@ MAX_TABLES = 4
 BUILD_TILE_TOKENS = 2048
 REDUCE_FAN_IN = 8
 SM89_MAX_DYNAMIC_SMEM_BYTES = 99 * 1024  # smallest opt-in limit among sm_80/89/90
-# Query pass launch shapes race_query accepts: power-of-two tiles in
-# [32, 1024], 256 or 512 threads.
+# Query pass tiles race_query accepts: powers of two in [32, 1024].
 QUERY_TILES = [32, 64, 128, 256, 512, 1024]
-QUERY_WARPS = [8, 16]
 QUERY_PAIR_TOKENS = 2  # kQueryPairTokens: tokens a query_kernel warp handles per step
 
 HEAD_DIMS = [64, 128]
@@ -144,9 +142,7 @@ def test_tree_reduce_adds_every_tile_exactly_once():
         assert sorted(workspace[0]) == list(range(num_tiles)), num_tiles
 
 
-def query_smem_regions(
-    head_dim: int, num_planes: int, num_tables: int, warps: int = WARPS
-) -> list[tuple[int, int]]:
+def query_smem_regions(head_dim: int, num_planes: int, num_tables: int) -> list[tuple[int, int]]:
     """(offset, length) in floats of each region, mirroring QuerySmem."""
     corners = 1 << num_planes
 
@@ -156,16 +152,15 @@ def query_smem_regions(
     buckets = (0, num_tables * corners * head_dim)
     mass = (buckets[1], num_tables * corners)
     planes = (mass[0] + round_up4(mass[1]), num_tables * num_planes * head_dim)
-    probs = (planes[0] + planes[1], warps * QUERY_PAIR_TOKENS * round_up4(num_tables * corners))
+    probs = (planes[0] + planes[1], WARPS * QUERY_PAIR_TOKENS * round_up4(num_tables * corners))
     return [buckets, mass, planes, probs]
 
 
 @pytest.mark.parametrize("head_dim", HEAD_DIMS)
 @pytest.mark.parametrize("num_planes", PLANE_COUNTS)
 @pytest.mark.parametrize("num_tables", [1, 2, 3, 4])
-@pytest.mark.parametrize("warps", QUERY_WARPS)
-def test_query_smem_layout(head_dim, num_planes, num_tables, warps):
-    regions = query_smem_regions(head_dim, num_planes, num_tables, warps)
+def test_query_smem_layout(head_dim, num_planes, num_tables):
+    regions = query_smem_regions(head_dim, num_planes, num_tables)
     for (offset, length), (next_offset, _) in zip(regions[:-1], regions[1:], strict=True):
         assert offset + length <= next_offset
     for offset, _ in regions:
@@ -193,23 +188,22 @@ def query_token_owners(seq_len: int, tile_tokens: int, warps: int) -> list[list[
 
 
 @pytest.mark.parametrize("tile_tokens", QUERY_TILES)
-@pytest.mark.parametrize("warps", QUERY_WARPS)
 @pytest.mark.parametrize("seq_len", [1, 7, 31, 33, 1000, 1023, 1025, 2049, 3 * 1024 + 517])
-def test_query_tokens_covered_once(tile_tokens, warps, seq_len):
-    # Any tile and block size gives the same output only if every token is
-    # handled by exactly one warp, and never by a CTA outside its tile.
-    owners = query_token_owners(seq_len, tile_tokens, warps)
+def test_query_tokens_covered_once(tile_tokens, seq_len):
+    # Any tile gives the same output only if every token is handled by
+    # exactly one warp, and never by a CTA outside its tile.
+    owners = query_token_owners(seq_len, tile_tokens, WARPS)
     assert all(len(o) == 1 for o in owners)
     for token, ((cta, _, _, _, _),) in enumerate(owners):
         assert cta == token // tile_tokens
 
 
 @pytest.mark.parametrize("tile_tokens", QUERY_TILES)
-@pytest.mark.parametrize("warps", QUERY_WARPS)
-def test_query_pair_tails(tile_tokens, warps):
+def test_query_pair_tails(tile_tokens):
     # A warp pairs (token, token + warps). Only the last step of a warp in the
     # last tile can be a single token, and that happens exactly when the
     # pair's second token is past the tile end.
+    warps = WARPS
     for seq_len in sorted({1, warps - 1, warps, warps + 1, 2 * warps - 1, 2 * warps + 1,
                            tile_tokens - 1, tile_tokens, tile_tokens + 1,
                            tile_tokens + warps + 1, 3 * tile_tokens + 2 * warps - 1} - {0}):

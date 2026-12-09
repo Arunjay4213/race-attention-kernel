@@ -239,51 +239,44 @@ QUERY_LAUNCH_SHAPES = [  # (batch, heads, head_dim, L, P)
 @pytest.mark.parametrize("shape", QUERY_LAUNCH_SHAPES)
 def test_query_launch_shape_is_bitwise_invisible(race, tensor_cores, seq_len, shape):
     # A token's output depends only on its own query row and the reduced
-    # totals, so every tile and block size must give the same bits.
+    # totals, so every tile must give the same bits.
     batch, heads, head_dim, num_tables, num_planes = shape
     q, k, v, W = make_bf16_inputs(case_seed(seq_len, *shape), batch, heads, seq_len, head_dim,
                                   num_tables, num_planes, device="cuda")
     beta = torch.tensor(BETA, device="cuda")
 
-    def run(tile_tokens: int, threads: int) -> torch.Tensor:
+    def run(tile_tokens: int) -> torch.Tensor:
         return race.forward(q, k, v, W, beta, tensor_cores=tensor_cores,
-                            query_tile_tokens=tile_tokens, query_threads=threads)
+                            query_tile_tokens=tile_tokens)
 
-    expected = run(1024, 256)
-    assert torch.equal(run(0, 0), expected)
-    thread_counts = [256] if tensor_cores else [256, 512]
-    for tile_tokens, threads in itertools.product(QUERY_TILES, thread_counts):
-        assert torch.equal(run(tile_tokens, threads), expected), (tile_tokens, threads)
-    for threads in thread_counts:
-        assert torch.equal(run(0, threads), expected), threads
+    expected = run(1024)
+    assert torch.equal(run(0), expected)
+    for tile_tokens in QUERY_TILES:
+        assert torch.equal(run(tile_tokens), expected), tile_tokens
 
 
-@pytest.mark.parametrize("threads", [256, 512])
 @pytest.mark.parametrize("tile_tokens", [32, 256])
 @pytest.mark.parametrize("seq_len_past_tile", [1, 9, 17])
-def test_query_pair_tails_match_reference(race, tile_tokens, threads, seq_len_past_tile):
-    # fp32 query kernel: a warp handles (token, token + warps) together, and
-    # a last pair past the tile end runs alone. Covers N = 1, tile + 1 and
-    # tile + warps + 1 for 8 and 16 warps.
+def test_query_pair_tails_match_reference(race, tile_tokens, seq_len_past_tile):
+    # fp32 query kernel: a warp handles (token, token + 8) together, and a
+    # last pair past the tile end runs alone. Covers N = 1, tile + 1,
+    # tile + 8 + 1 and tile + 16 + 1.
     for seq_len in (1, tile_tokens + seq_len_past_tile):
-        q, k, v, W = make_bf16_inputs(case_seed(seq_len, tile_tokens, threads), 1, 2, seq_len,
-                                      128, 3, 3, device="cuda")
+        q, k, v, W = make_bf16_inputs(case_seed(seq_len, tile_tokens), 1, 2, seq_len, 128, 3, 3,
+                                      device="cuda")
         out = race.forward(q, k, v, W, torch.tensor(BETA, device="cuda"),
-                           query_tile_tokens=tile_tokens, query_threads=threads)
+                           query_tile_tokens=tile_tokens)
         check_output(race, out, q, k, v, W, BETA, False)
 
 
 def test_rejects_invalid_query_launch(race, tensor_cores):
     q, k, v, W = make_bf16_inputs(10, 1, 1, 64, 64, 2, 2, device="cuda")
     beta = torch.tensor(1.0)
-    bad = [(16, 0), (48, 0), (2048, 0), (-32, 0), (0, 128), (0, 1024), (0, -256)]
-    if tensor_cores:
-        bad.append((0, 512))
-    for tile_tokens, threads in bad:
-        with pytest.raises(RuntimeError, match="query_"):
+    for tile_tokens in (16, 48, 2048, -32):
+        with pytest.raises(RuntimeError, match="query_tile_tokens"):
             race.forward(q, k, v, W, beta, tensor_cores=tensor_cores,
-                         query_tile_tokens=tile_tokens, query_threads=threads)
-            pytest.fail(f"accepted tile {tile_tokens}, threads {threads}")
+                         query_tile_tokens=tile_tokens)
+            pytest.fail(f"accepted tile {tile_tokens}")
 
 
 def offset_view(t: torch.Tensor, offset_elements: int) -> torch.Tensor:

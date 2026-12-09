@@ -61,9 +61,9 @@ The binding's functions are not differentiable; `ops.race_attention` is.
    Warps stage 16 tokens at a time (φ and v in double-buffered shared memory), then each thread folds the stage into the (r, c) slots of B it owns in registers.
 2. `tree_reduce_pass_kernel`: sums the per-tile partials in place, 8 tiles per launch with a fixed pairwise tree, ⌈log₈(tiles)⌉ launches.
    The order depends only on N, so results are bitwise reproducible.
-3. `query_kernel`: grid (⌈N/tile⌉, B·H), 256 or 512 threads; loads the final A, B and all planes into dynamic shared memory (up to 91 KB, opted in above 48 KB), one warp per pair of query tokens (token, token + warps) so each bucket row load serves both, one reciprocal per token, bf16 store.
-   `race_query` picks the block size with more resident threads per SM, then the largest tile in {1024, 512, 256} that still gives every resident CTA slot of the GPU a CTA (1024 at large N), and caches the choice per device.
-   The output is bitwise the same for every tile and block size; `forward(..., query_tile_tokens=, query_threads=)` forces them for tests.
+3. `query_kernel`: grid (⌈N/tile⌉, B·H); loads the final A, B and all planes into dynamic shared memory (up to 83 KB, opted in above 48 KB), one warp per pair of query tokens (token, token + 8) so each bucket row load serves both, one reciprocal per token, bf16 store.
+   `race_query` picks the largest tile in {1024, 512, 256} that still gives every resident CTA slot of the GPU a CTA (1024 at large N), and caches the slot count per (device, L).
+   The output is bitwise the same for every tile; `forward(..., query_tile_tokens=)` forces one for tests.
 
 Hashing a token (kernels 1 and 3): each projection is a warp-wide dot product that every lane receives bitwise identical.
 Lane j keeps the projection of one (token, table, plane) and evaluates tanh and the sigmoid pair for it, so each runs once per plane instead of in all 32 lanes; the pairs are then shuffled to the corner lanes, and lane r multiplies the P factors of corner r in plane order.
@@ -82,7 +82,7 @@ Both kernels hash one stage of 32 tokens at a time for all L tables at once (256
 3. `bucket_build_tc_kernel`, grid (tiles, B·H), 2048 keys per CTA: B += Φᵀ V, [L·R × 32] × [32 × d], with the B fragments in registers for the whole tile (warp w owns column tile w mod d/16).
    A is summed on CUDA cores from the same rounded Φ, one fixed corner per thread.
    K and V arrive by 16-byte `cp.async`, V double-buffered, zero-filled past N.
-4. `query_tc_kernel`, grid (⌈N/tile⌉, B·H), the same tile rule as `query_kernel`: Num = Φ_Q B, [32 × L·R] × [L·R × d], with B split into hi + lo and held as register-resident fragments for the whole CTA; Den = Φ_Q A on CUDA cores from the same rounded Φ_Q and fp32 A; one reciprocal per token and a 16-byte bf16 store.
+4. `query_tc_kernel`, grid (⌈N/1024⌉, B·H): Num = Φ_Q B, [32 × L·R] × [L·R × d], with B split into hi + lo and held as register-resident fragments for the whole CTA; Den = Φ_Q A on CUDA cores from the same rounded Φ_Q and fp32 A; one reciprocal per token and a 16-byte bf16 store.
 
 All shared memory is static (at most 40064 bytes), and every kernel compiles without spills.
 q, k and v must be 16-byte aligned for this path.
@@ -171,7 +171,7 @@ Without that bound the round trip exceeds the backward tolerance by up to 7.2× 
 - `stage_tokens` / `accumulate_stage` in `race_internal.cuh`: the double-buffer barrier invariant and the masking of tail tokens.
 - `query_kernel`: the dynamic shared-memory layout (`QuerySmem`) and the `cudaFuncSetAttribute` opt-in.
 - The alignment assumptions of the vector loads: bf16 rows need 8-byte alignment, which the binding checks.
-- Performance, not correctness: the query kernel's 80 KB of shared memory at P = 5, L = 4 allows only one CTA per SM on sm_89 (L40S), and `bucket_build_kernel<128, 5>` sits at 60 registers.
+- Performance, not correctness: the query kernel's 83 KB of shared memory at P = 5, L = 4 allows only one CTA per SM on sm_89 (L40S), and `bucket_build_kernel<128, 5>` sits at 60 registers.
 
 For the backward:
 

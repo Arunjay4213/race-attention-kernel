@@ -58,13 +58,10 @@ namespace wmma = nvcuda::wmma;
 
 using detail::bf16;
 using detail::dispatch_shape;
-using detail::fit_query_tile;
 using detail::is_valid_query_launch;
 using detail::kMinQueryTileTokens;
 using detail::kThreads;
 using detail::kWarps;
-using detail::PerDeviceCache;
-using detail::resident_slots;
 using detail::token_row_offset;
 using detail::workspace_slice_offset;
 
@@ -759,19 +756,6 @@ cudaError_t dispatch_shape_tables(const ForwardShape& shape, Fn&& fn) {
     });
 }
 
-// Resident CTA slots of query_tc_kernel<D, P, L> on the current device,
-// cached per device.
-template <int D, int P, int L>
-cudaError_t query_tc_slots(int& slots) {
-    static PerDeviceCache<1> cache;
-    int device = 0;
-    const cudaError_t err = cudaGetDevice(&device);
-    if (err != cudaSuccess) return err;
-    return cache.get(device, 0, slots, [&](int& value) {
-        return resident_slots(query_tc_kernel<D, P, L>, device, kThreads, 0, value);
-    });
-}
-
 bool is_tc_aligned(const void* ptr) {
     return reinterpret_cast<uintptr_t>(ptr) % kTensorCoreAlignmentBytes == 0;
 }
@@ -805,20 +789,16 @@ cudaError_t race_query_tc(const bf16* q, const float* planes, const float* beta,
     // Every valid tile is a multiple of kTcStageTokens, so the stage groups
     // are the same token groups for every tile size.
     if (!is_supported(shape) || !is_tc_aligned(q) || !is_tc_aligned(out) ||
-        !is_valid_query_launch(launch, true)) {
+        !is_valid_query_launch(launch)) {
         return cudaErrorInvalidValue;
     }
     return dispatch_shape_tables(shape, [&](auto dim, auto planes_count, auto tables) {
         constexpr int D = decltype(dim)::value;
         constexpr int P = decltype(planes_count)::value;
         constexpr int L = decltype(tables)::value;
-        int tile_tokens = launch.tile_tokens;
-        if (tile_tokens == 0) {
-            int slots = 0;
-            const cudaError_t err = query_tc_slots<D, P, L>(slots);
-            if (err != cudaSuccess) return err;
-            tile_tokens = fit_query_tile(shape, slots);
-        }
+        // Smaller tiles were slower here on the L4 even at small N, so the
+        // automatic tile is always the largest.
+        const int tile_tokens = launch.tile_tokens == 0 ? kQueryTileTokens : launch.tile_tokens;
         const dim3 grid(ceil_div_c(shape.seq_len, tile_tokens), shape.batch_heads);
         query_tc_kernel<D, P, L><<<grid, kThreads, 0, stream>>>(q, planes, beta, workspace, out,
                                                                 shape.seq_len, tile_tokens);

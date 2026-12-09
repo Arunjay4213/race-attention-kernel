@@ -46,12 +46,10 @@ constexpr int kBuildTileTokens = 2048;
 constexpr int kQueryTileTokens = 1024;
 
 // Launch shape of the query pass; 0 picks automatically (see race_query).
-// Only tests force values: tile_tokens must be a power of two in
-// [32, kQueryTileTokens], threads 256 or 512 (256 for the tensor-core pass).
-// The output is bitwise the same for every valid choice.
+// Only tests force a tile: a power of two in [32, kQueryTileTokens]. The
+// output is bitwise the same for every valid tile.
 struct QueryLaunch {
     int tile_tokens = 0;
-    int threads = 0;
 };
 
 bool is_supported(const ForwardShape& shape);
@@ -67,10 +65,8 @@ cudaError_t race_bucket_build(const __nv_bfloat16* k, const __nv_bfloat16* v, co
 
 cudaError_t race_bucket_reduce(float* workspace, const ForwardShape& shape, cudaStream_t stream);
 
-// The automatic shape uses the block size (256 or 512 threads) with more
-// resident threads per SM, then the largest tile in {1024, 512, 256} that
-// still fills every resident CTA slot of the GPU. The choice is cached per
-// device.
+// The automatic tile is the largest in {1024, 512, 256} that still fills
+// every resident CTA slot of the GPU. The slot count is cached per device.
 cudaError_t race_query(const __nv_bfloat16* q, const float* planes, const float* beta,
                        const float* workspace, __nv_bfloat16* out, const ForwardShape& shape,
                        cudaStream_t stream, const QueryLaunch& launch = {});

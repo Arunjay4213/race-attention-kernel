@@ -44,7 +44,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
-#include <type_traits>
 
 #include "race_common.cuh"
 #include "race_internal.cuh"
@@ -63,8 +62,8 @@ using detail::kMaxPlanes;
 using detail::kMaxTables;
 using detail::fit_query_tile;
 using detail::is_valid_query_launch;
-using detail::kMaxQueryThreads;
 using detail::kThreads;
+using detail::kWarps;
 using detail::PerDeviceCache;
 using detail::resident_slots;
 using detail::round_up4;
@@ -137,8 +136,8 @@ struct QuerySmem {
     __host__ __device__ static int probs(int num_tables) {
         return planes(num_tables) + num_tables * P * D;
     }
-    __host__ __device__ static int total_floats(int num_tables, int warps) {
-        return probs(num_tables) + warps * kQueryPairTokens * probs_stride(num_tables);
+    __host__ __device__ static int total_floats(int num_tables) {
+        return probs(num_tables) + kWarps * kQueryPairTokens * probs_stride(num_tables);
     }
 };
 
@@ -209,7 +208,6 @@ __device__ __forceinline__ void query_rows(const bf16* __restrict__ queries,
 #pragma unroll
         for (int j = 0; j < kVec; ++j) numer[t][j] = 0.0f;
     }
-    // Unrolling the table loop spills the 512-thread image (64 registers).
 #pragma unroll 1
     for (int table = 0; table < num_tables; ++table) {
         const float* table_buckets = buckets_s + table * kBucketFloats + lane * kVec;
@@ -252,18 +250,12 @@ __device__ __forceinline__ void query_rows(const bf16* __restrict__ queries,
     __syncwarp();  // probs_s is rewritten by the next rows
 }
 
-// Grid: x = query tiles of tile_tokens, y = batch_heads. Block: kBlockThreads
-// (256 or 512). Each warp handles tokens in pairs (token, token + warps), so
-// one bucket row load serves two tokens; a pair whose second token is past
-// the tile runs the one-token path. `totals` is workspace tile 0. The block
-// size is a template parameter so that each size gets its own register
-// budget. Under a plain 512-thread bound ptxas targets 40 registers and
-// spills on sm_89 and sm_90; asking for 2 resident CTAs caps it at 64
-// instead, and 2 CTAs of 512 threads is the most shared memory allows for
-// the configurations where 512 threads win. The 256-thread image keeps the
-// bound it always had.
-template <int D, int P, int kBlockThreads>
-__global__ void __launch_bounds__(kBlockThreads, kBlockThreads == kMaxQueryThreads ? 2 : 0)
+// Grid: x = query tiles of tile_tokens, y = batch_heads. Each warp handles
+// tokens in pairs (token, token + kWarps), so one bucket row load serves two
+// tokens; a pair whose second token is past the tile runs the one-token
+// path. `totals` is workspace tile 0.
+template <int D, int P>
+__global__ void __launch_bounds__(kThreads)
     query_kernel(const bf16* __restrict__ queries, const float* __restrict__ planes,
                  const float* __restrict__ beta_ptr, const float* __restrict__ totals,
                  bf16* __restrict__ out, int seq_len, int num_tables, int tile_tokens) {
@@ -272,7 +264,6 @@ __global__ void __launch_bounds__(kBlockThreads, kBlockThreads == kMaxQueryThrea
     constexpr int kVec = Dims<D, P>::kVec;
     constexpr int kSliceFloats = Dims<D, P>::kSliceFloats;
     constexpr int kBucketFloats = kCorners * D;
-    constexpr int kBlockWarps = kBlockThreads / kWarpSize;
 
     extern __shared__ __align__(16) float smem[];
     float* buckets_s = smem + Layout::buckets(num_tables);  // [L][R][D]
@@ -288,7 +279,7 @@ __global__ void __launch_bounds__(kBlockThreads, kBlockThreads == kMaxQueryThrea
 
     // The L slices of this head are contiguous in the workspace (bh-major).
     const float* head_totals = totals + static_cast<size_t>(bh) * num_tables * kSliceFloats;
-    for (int i = threadIdx.x; i < num_tables * kSliceFloats; i += kBlockThreads) {
+    for (int i = threadIdx.x; i < num_tables * kSliceFloats; i += kThreads) {
         const int table = i / kSliceFloats;
         const int offset = i - table * kSliceFloats;
         const float value = head_totals[i];
@@ -298,7 +289,7 @@ __global__ void __launch_bounds__(kBlockThreads, kBlockThreads == kMaxQueryThrea
             mass_s[table * kCorners + offset - kBucketFloats] = value;
         }
     }
-    for (int i = threadIdx.x; i < num_tables * P * D; i += kBlockThreads) planes_s[i] = planes[i];
+    for (int i = threadIdx.x; i < num_tables * P * D; i += kThreads) planes_s[i] = planes[i];
     const float beta = *beta_ptr;
     __syncthreads();
 
@@ -307,10 +298,9 @@ __global__ void __launch_bounds__(kBlockThreads, kBlockThreads == kMaxQueryThrea
 
     // Warp-uniform loop: only __syncwarp inside, no block barriers. A tile
     // with fewer tokens than warps leaves the extra warps idle.
-    for (int token = tile_begin + warp; token < tile_end;
-         token += kQueryPairTokens * kBlockWarps) {
+    for (int token = tile_begin + warp; token < tile_end; token += kQueryPairTokens * kWarps) {
         const size_t first = token_row_offset(bh, token, seq_len, D) + lane * kVec;
-        const int second = token + kBlockWarps;
+        const int second = token + kWarps;
         if (second < tile_end) {
             const size_t rows[2] = {first,
                                     token_row_offset(bh, second, seq_len, D) + lane * kVec};
@@ -325,74 +315,36 @@ __global__ void __launch_bounds__(kBlockThreads, kBlockThreads == kMaxQueryThrea
 }
 
 template <int D, int P>
-size_t query_smem_bytes(int num_tables, int threads) {
-    return static_cast<size_t>(QuerySmem<D, P>::total_floats(num_tables, threads / kWarpSize)) *
-           sizeof(float);
+size_t query_smem_bytes(int num_tables) {
+    return static_cast<size_t>(QuerySmem<D, P>::total_floats(num_tables)) * sizeof(float);
 }
 
-// Calls fn(integral_constant<threads>) for threads 256 or 512.
-template <typename Fn>
-cudaError_t dispatch_query_threads(int threads, Fn&& fn) {
-    if (threads == kMaxQueryThreads) return fn(std::integral_constant<int, kMaxQueryThreads>{});
-    return fn(std::integral_constant<int, kThreads>{});
-}
-
-// Worst case (L = 4, P = 5, D = 128, 512 threads) is ~91 KB, above the
-// 48 KB default, so larger configurations opt in. The attribute is per
-// device, so it is set on every call rather than cached, and it must be set
-// before an occupancy query.
-template <int D, int P, int kBlockThreads>
+// Worst case (L = 4, P = 5, D = 128) is ~83 KB, above the 48 KB default, so
+// larger configurations opt in. The attribute is per device, so it is set
+// on every call rather than cached, and it must be set before an occupancy
+// query.
+template <int D, int P>
 cudaError_t opt_in_query_smem(int num_tables) {
-    const size_t smem_bytes = query_smem_bytes<D, P>(num_tables, kBlockThreads);
+    const size_t smem_bytes = query_smem_bytes<D, P>(num_tables);
     if (smem_bytes <= kDefaultDynamicSmemBytes) return cudaSuccess;
-    return cudaFuncSetAttribute(query_kernel<D, P, kBlockThreads>,
-                                cudaFuncAttributeMaxDynamicSharedMemorySize,
+    return cudaFuncSetAttribute(query_kernel<D, P>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 static_cast<int>(smem_bytes));
 }
 
+// Resident CTA slots of query_kernel<D, P> with num_tables tables on the
+// current device, cached per (device, L).
 template <int D, int P>
-cudaError_t query_slots(int device, int num_tables, int threads, int& slots) {
-    return dispatch_query_threads(threads, [&](auto block_threads) {
-        constexpr int kBlockThreads = decltype(block_threads)::value;
-        const cudaError_t err = opt_in_query_smem<D, P, kBlockThreads>(num_tables);
-        if (err != cudaSuccess) return err;
-        return resident_slots(query_kernel<D, P, kBlockThreads>, device, kBlockThreads,
-                              query_smem_bytes<D, P>(num_tables, kBlockThreads), slots);
-    });
-}
-
-// The block size with more resident threads per SM, ties to 256. A size
-// with no resident CTA is never picked. Cached per (device, L), packed as
-// slots * 2 + (threads == 512).
-template <int D, int P>
-cudaError_t auto_query_threads(int num_tables, int& threads, int& slots) {
+cudaError_t query_slots(int num_tables, int& slots) {
     static PerDeviceCache<kMaxTables> cache;
     int device = 0;
-    cudaError_t err = cudaGetDevice(&device);
+    const cudaError_t err = cudaGetDevice(&device);
     if (err != cudaSuccess) return err;
-    int packed = 0;
-    err = cache.get(device, num_tables - 1, packed, [&](int& value) {
-        int small_slots = 0;
-        int large_slots = 0;
-        const cudaError_t e = query_slots<D, P>(device, num_tables, kThreads, small_slots);
+    return cache.get(device, num_tables - 1, slots, [&](int& value) {
+        const cudaError_t e = opt_in_query_smem<D, P>(num_tables);
         if (e != cudaSuccess) return e;
-        // The 512-thread image needs more shared memory. On a device whose
-        // opt-in limit is too small for it, fall back to 256 threads instead
-        // of failing, and clear the error so the launch check does not see it.
-        if (query_slots<D, P>(device, num_tables, kMaxQueryThreads, large_slots) != cudaSuccess) {
-            cudaGetLastError();
-            large_slots = 0;
-        }
-        const bool large = large_slots * kMaxQueryThreads > small_slots * kThreads;
-        const int best = large ? large_slots : small_slots;
-        if (best == 0) return cudaErrorInvalidConfiguration;
-        value = best * 2 + (large ? 1 : 0);
-        return cudaSuccess;
+        return resident_slots(query_kernel<D, P>, device, kThreads,
+                              query_smem_bytes<D, P>(num_tables), value);
     });
-    if (err != cudaSuccess) return err;
-    threads = packed & 1 ? kMaxQueryThreads : kThreads;
-    slots = packed >> 1;
-    return cudaSuccess;
 }
 
 }  // namespace
@@ -459,40 +411,23 @@ cudaError_t race_bucket_reduce(float* workspace, const ForwardShape& shape, cuda
 cudaError_t race_query(const bf16* q, const float* planes, const float* beta,
                        const float* workspace, bf16* out, const ForwardShape& shape,
                        cudaStream_t stream, const QueryLaunch& launch) {
-    if (!is_supported(shape) || !is_valid_query_launch(launch, false)) {
-        return cudaErrorInvalidValue;
-    }
+    if (!is_supported(shape) || !is_valid_query_launch(launch)) return cudaErrorInvalidValue;
     return dispatch_shape(shape, [&](auto dim, auto planes_count) {
         constexpr int D = decltype(dim)::value;
         constexpr int P = decltype(planes_count)::value;
-        int threads = launch.threads;
         int tile_tokens = launch.tile_tokens;
-        if (threads == 0 || tile_tokens == 0) {
+        if (tile_tokens == 0) {
             int slots = 0;
-            cudaError_t err = cudaSuccess;
-            if (threads == 0) {
-                err = auto_query_threads<D, P>(shape.num_tables, threads, slots);
-            } else {
-                int device = 0;
-                err = cudaGetDevice(&device);
-                if (err == cudaSuccess) {
-                    err = query_slots<D, P>(device, shape.num_tables, threads, slots);
-                }
-            }
+            const cudaError_t err = query_slots<D, P>(shape.num_tables, slots);
             if (err != cudaSuccess) return err;
-            if (tile_tokens == 0) tile_tokens = fit_query_tile(shape, slots);
+            tile_tokens = fit_query_tile(shape, slots);
         }
+        const cudaError_t err = opt_in_query_smem<D, P>(shape.num_tables);
+        if (err != cudaSuccess) return err;
         const dim3 grid(ceil_div(shape.seq_len, tile_tokens), shape.batch_heads);
-        return dispatch_query_threads(threads, [&](auto block_threads) {
-            constexpr int kBlockThreads = decltype(block_threads)::value;
-            const cudaError_t err = opt_in_query_smem<D, P, kBlockThreads>(shape.num_tables);
-            if (err != cudaSuccess) return err;
-            query_kernel<D, P, kBlockThreads>
-                <<<grid, kBlockThreads, query_smem_bytes<D, P>(shape.num_tables, kBlockThreads),
-                   stream>>>(q, planes, beta, workspace, out, shape.seq_len, shape.num_tables,
-                             tile_tokens);
-            return cudaGetLastError();
-        });
+        query_kernel<D, P><<<grid, kThreads, query_smem_bytes<D, P>(shape.num_tables), stream>>>(
+            q, planes, beta, workspace, out, shape.seq_len, shape.num_tables, tile_tokens);
+        return cudaGetLastError();
     });
 }
 
