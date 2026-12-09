@@ -6,7 +6,7 @@ Status: validated on an NVIDIA A10G (sm_86, 99 KB opt-in shared memory) with tor
 All 2170 tests in `tests/` pass there (CPU and GPU, forward in both variants and backward), and compute-sanitizer memcheck, racecheck, synccheck and initcheck report no errors on `infra/sanitize_cases.py noncausal`.
 The kernels compile with nvcc 12.8 for sm_80, sm_86, sm_89 and sm_90 with no spills; the fp32-core kernels use at most 64 registers per thread, the tensor-core kernels up to 202 (table below).
 Measurements of the fp32-core path and the one bug found on the GPU are in `benchmarks/a10g_first_run.md`; the tensor-core path is measured in the last section of this file.
-The fp32-core path stays the default; `ops.race_attention` uses it.
+The fp32-core path stays the default; `ops.race_attention` uses it unless called with `tensor_cores=True`.
 
 ## Math
 
@@ -27,7 +27,7 @@ If Den underflows to exactly 0 (only possible for very large β), the output row
 |---|---|
 | `reference.py` | PyTorch reference: `race_forward_reference`, `corner_probs_softmax`, `corner_probs_bernoulli`, `bucket_sums`, and the decomposed backward `race_backward_reference` |
 | `BACKWARD_DERIVATION.md` | the backward's vector-Jacobian product, derived step by step, and what is saved |
-| `ops.py` | `race_attention(q, k, v, W, beta)` and `RaceAttentionFunction`, the autograd wrapper |
+| `ops.py` | `race_attention(q, k, v, W, beta, tensor_cores=False)` and `RaceAttentionFunction`, the autograd wrapper |
 | `kernels/race_fwd.h` | plain C++ forward launcher API (no torch), tensor and workspace layouts |
 | `kernels/race_fwd.cu` | the forward's query and tree-reduce kernels and the forward launchers |
 | `kernels/race_fwd_tc.h` | launcher API of the tensor-core forward (same shapes and workspace as `race_fwd.h`) |
@@ -35,7 +35,7 @@ If Den underflows to exactly 0 (only possible for very large β), the output row
 | `kernels/race_bwd.h` | plain C++ backward launcher API and backward workspace layout |
 | `kernels/race_bwd.cu` | the backward's query-gradient, key-gradient and β-reduce kernels and launchers |
 | `kernels/race_internal.cuh` | shared launch constants, dispatch, and the bucket build kernel (forward A/B and backward dA/dB) |
-| `kernels/race_common.cuh` | device helpers: bf16 vector I/O, warp all-reduce, sigmoid pair, corner probability, corner reduce-scatter |
+| `kernels/race_common.cuh` | device helpers: bf16 vector I/O, warp all-reduce, plane projection, sigmoid pair, corner probability from per-plane lanes, corner reduce-scatter |
 | `kernels/torch_binding.cpp` | `forward`, `forward_debug(...) -> (o, A, B)`, `forward_train(...) -> (o, bucket_totals)`, each with `tensor_cores=False`, and `backward(...) -> (dq, dk, dv, dbeta)` |
 | `build.py` | JIT build via `torch.utils.cpp_extension.load`, `load_extension()` |
 | `tests/test_reference.py` | CPU tests of the forward reference |
@@ -44,11 +44,14 @@ If Den underflows to exactly 0 (only possible for very large β), the output row
 | `tests/test_backward_emulation.py` | the same for the backward: reduce-scatter, layouts, fp32 data flow |
 | `tests/test_forward_cuda.py` | forward GPU tests (skipped without CUDA) |
 | `tests/test_backward_cuda.py` | backward and autograd GPU tests (skipped without CUDA) |
+| `tests/test_host_cuda.py` | GPU tests of how β reaches the kernels: every form gives the same bits, and a float or CPU β does not synchronize |
 | `tests/numerics.py` | input generation and the derived tolerances |
 | `bench/bench_forward.py` | forward timing against the HBM roofline, `--variant fp32`, `tc` or `both` |
-| `bench/bench_backward.py` | backward and forward + backward timing against the HBM roofline |
+| `bench/bench_backward.py` | backward and forward + backward timing against the HBM roofline, the latter with either forward |
+| `bench/bench_host.py` | wall-clock host time per `ops.race_attention` call for a float, CPU and CUDA β, no synchronization between calls |
 
 Inputs: q, k, v are [B, H, N, d] bf16 contiguous CUDA tensors with identical shapes, W is [L, P, d] fp32, β is a one-element tensor (CPU or CUDA).
+A CUDA β is read by the kernels in place; a CPU β is read on the host and written into a new device scalar, so neither waits for the stream (`beta.to(q.device())` on a CPU tensor would copy and then synchronize).
 Limits: d ∈ {64, 128}, P ∈ {1..5}, L ∈ {1..4}, B·H ≤ 65535, N ≤ 2³¹ − 2049.
 The binding's functions are not differentiable; `ops.race_attention` is.
 
@@ -58,7 +61,14 @@ The binding's functions are not differentiable; `ops.race_attention` is.
    Warps stage 16 tokens at a time (φ and v in double-buffered shared memory), then each thread folds the stage into the (r, c) slots of B it owns in registers.
 2. `tree_reduce_pass_kernel`: sums the per-tile partials in place, 8 tiles per launch with a fixed pairwise tree, ⌈log₈(tiles)⌉ launches.
    The order depends only on N, so results are bitwise reproducible.
-3. `query_kernel`: grid (⌈N/1024⌉, B·H); loads the final A, B and all planes into dynamic shared memory (up to 80 KB, opted in above 48 KB), one warp per query token, one reciprocal per token, bf16 store.
+3. `query_kernel`: grid (⌈N/tile⌉, B·H); loads the final A, B and all planes into dynamic shared memory (up to 83 KB, opted in above 48 KB), one warp per pair of query tokens (token, token + 8) so each bucket row load serves both, one reciprocal per token, bf16 store.
+   `race_query` picks the largest tile in {1024, 512, 256} that still gives every resident CTA slot of the GPU a CTA (1024 at large N), and caches the slot count per (device, L).
+   The output is bitwise the same for every tile; `forward(..., query_tile_tokens=)` forces one for tests.
+
+Hashing a token (kernels 1 and 3): each projection is a warp-wide dot product that every lane receives bitwise identical.
+Lane j keeps the projection of one (token, table, plane) and evaluates tanh and the sigmoid pair for it, so each runs once per plane instead of in all 32 lanes; the pairs are then shuffled to the corner lanes, and lane r multiplies the P factors of corner r in plane order.
+The query kernel puts plane t of table l in lane l·P + t, the bucket build puts plane t of the warp's i-th staged token (2 per stage) in lane i·P + t.
+The functions and their inputs are the same as when every lane evaluated every plane, so the results are too.
 
 ### Tensor-core forward (`tensor_cores=True`)
 
@@ -88,6 +98,9 @@ Size example: N = 2²⁰, B·H = 4, L = 4, P = 4, d = 128 gives 512 · 4 · 4 ·
 ## Backward
 
 `ops.race_attention(q, k, v, W, beta)` is differentiable in q, k, v and β (W is fixed; passing a W that requires grad raises).
+β may be a float, which becomes an fp32 scalar on q's device (a fill kernel, no synchronization), or a one-element tensor on any device.
+The one synchronizing step is copying dβ back to a CPU β that requires grad.
+`tensor_cores=True` (off by default) runs the tensor-core forward and saves its bucket totals; the backward is the same fp32-core one, and q, k and v must be 16-byte aligned.
 The derivation is in `BACKWARD_DERIVATION.md`.
 
 Saved for backward: q, k, v, W, β and the reduced A, B as `bucket_totals` [B, H, L, R·(d+1)] fp32, L·R·(d+1) floats per head (33 KB at P = 4, L = 4, d = 128).
@@ -96,7 +109,7 @@ Double backward raises (`once_differentiable`).
 
 The backward is five launches on one stream (`race_backward` in `kernels/race_bwd.h`):
 
-1. `query_grad_kernel`: grid (⌈N/1024⌉, B·H), one warp per query token, A, B and the planes in dynamic shared memory (up to 85 KB, opted in above 48 KB).
+1. `query_grad_kernel`: grid (⌈N/1024⌉, B·H), one warp per query token, A, B and the planes in dynamic shared memory (up to 85.5 KB, opted in above 48 KB).
    Three passes over the tables per token: hash, then y = B · dO with Den and g · Num, then dφ, the chain rule through φ and tanh, and dq.
    Writes dq, a per-token pair (1/Den, dDen), and one β partial per CTA.
 2. `bucket_build_kernel<D, P, true>`: the forward's bucket build over (q, dO) with the per-token pair as weights, giving per-tile dB and dA.
@@ -119,7 +132,8 @@ python -m pytest -q tests/test_backward_reference.py tests/test_backward_emulati
 python -m pytest -q tests/test_forward_cuda.py    # GPU
 python -m pytest -q tests/test_backward_cuda.py   # GPU
 python bench/bench_forward.py                     # N = 2^14 .. 2^20, d = 128, B·H = 4, both variants
-python bench/bench_backward.py                    # same grid, backward and forward + backward
+python bench/bench_backward.py                    # same grid, backward and forward + backward (fp32 and tc forward)
+python bench/bench_host.py                        # N = 2^10 .. 2^14, host time per call by kind of β
 ```
 
 Compile-only check without a GPU or torch:
@@ -157,12 +171,12 @@ Without that bound the round trip exceeds the backward tolerance by up to 7.2× 
 - `stage_tokens` / `accumulate_stage` in `race_internal.cuh`: the double-buffer barrier invariant and the masking of tail tokens.
 - `query_kernel`: the dynamic shared-memory layout (`QuerySmem`) and the `cudaFuncSetAttribute` opt-in.
 - The alignment assumptions of the vector loads: bf16 rows need 8-byte alignment, which the binding checks.
-- Performance, not correctness: the query kernel's 80 KB of shared memory at P = 5, L = 4 allows only one CTA per SM on sm_89 (L40S), and `bucket_build_kernel<128, 5>` sits at 60 registers.
+- Performance, not correctness: the query kernel's 83 KB of shared memory at P = 5, L = 4 allows only one CTA per SM on sm_89 (L40S), and `bucket_build_kernel<128, 5>` sits at 60 registers.
 
 For the backward:
 
 - `corner_reduce_scatter` (`race_common.cuh`): the lane and corner bookkeeping of the grouped folds. `tests/test_backward_emulation.py` runs the same algorithm lane by lane, so a mismatch there points at the CUDA transcription.
-- The `__syncwarp` placement in `query_grad_kernel` and `key_grad_kernel`: lanes 0..R−1 and 0..P−1 write per-warp scratch that every lane reads after the next `__syncwarp`.
+- The `__syncwarp` placement in `query_grad_kernel` and `key_grad_kernel`: lanes 0..R−1 (φ, y), lanes 0..L·P−1 (u and the sigmoids, lane l·P + t for plane t of table l; lanes 0..P−1 in `query_grad_kernel<128, 5>`, which hashes one table at a time) and lanes 0..P−1 (dℒ/dz) write per-warp scratch that every lane reads after the next `__syncwarp`.
 - `reciprocal` in `race_bwd.cu` (hardware approximation plus one Newton step, used for the sigmoids and 1/Den): if dq or dk is off by about 1 ulp everywhere, compare it with `1.0f / x`.
 - The weighted staging in `bucket_build_kernel<D, P, true>`: the per-token pair (1/Den, dDen) scales the value row and the mass.
 - The launch bound `__launch_bounds__(256, 4)` on the per-token kernels caps them at 64 registers; if a future nvcc spills there, the ptxas report will say so.

@@ -44,6 +44,14 @@
 // layout, so lanes r >= R carry copies and sums over corners are butterflies
 // over the low P lane bits (corner_allreduce_sum).
 //
+// The hash pass gives each (table, plane) its own lane for tanh and the
+// sigmoids (hash_planes_to_scratch), so a token costs one set of activations
+// per lane instead of L * P; the values land in per-warp scratch.
+// On the key side the chain rule back through phi does the same
+// (hash_grads_to_scratch): lane l * P + t sums h_t = sum_r phi[r] dphi[r]
+// c_{r,t} serially from the scratch, in the butterfly's pairing, instead of
+// all lanes running one butterfly per plane.
+//
 // Precision and reproducibility rules are the forward's (race_fwd.cu).
 #include "race_bwd.h"
 
@@ -75,6 +83,9 @@ using detail::token_row_offset;
 // Shared memory, not registers, is what limits residency for large L * R.
 constexpr int kMinBlocksPerSm = 4;
 
+// The first pass gives each (table, plane) its own lane.
+static_assert(detail::kMaxTables * detail::kMaxPlanes <= kWarpSize, "too many planes for a warp");
+
 // Dynamic shared memory of the two per-token kernels, in floats: the reduced
 // buckets of one head ([L][R][D], then [L][R] masses), all planes [L][P][D],
 // then kWarps per-warp scratch regions of `scratch_stride` floats. Same
@@ -97,36 +108,37 @@ struct TotalsSmem {
 };
 
 // Per-warp scratch of the two per-token kernels, in floats, rewritten for
-// every token. The first pass over the tables fills probs and hash, later
-// passes read them:
-//   probs        [L][R]     phi_l[r], written by lanes 0..R-1
-//   hash         [L][3][P]  u_t, sigmoid(2 beta u_t), sigmoid(-2 beta u_t),
-//                           written by lanes 0..P-1
-//   grad_z       [L][P]     dL/dz_{l,t} for z = w_{l,t} . x, written by lanes 0..P-1
-//   corner_grads [L][R]     y_l[r] = B_l[r] . g (query side only)
+// every token: one block of kTableFloats per table, each field starting at a
+// multiple of 4 floats. The first pass over the tables fills probs and hash,
+// later passes read them:
+//   probs        [R]     phi_l[r], written by lanes 0..R-1
+//   hash         [3][P]  u_t, sigmoid(2 beta u_t), sigmoid(-2 beta u_t),
+//                        written by lane l * P + t (lane t where the tables
+//                        are hashed one at a time, kHashOneTableAtATime)
+//   plane_grads  [P]     query side: dL/dz_{l,t} for z = w_{l,t} . x, written by
+//                        lanes 0..P-1; key side: h_t = sum_r phi[r] dphi[r] c_{r,t},
+//                        written by lane l * P + t
+//   corner_grads [R]     y_l[r] = B_l[r] . g (query side only)
+// On the key side, lanes 0..R-1 overwrite probs with phi[r] dphi[r] at slot
+// corner_tree_slot(r) before the chain rule; no later pass reads phi.
+// The field offsets are compile-time constants and a table's block is one
+// constant stride from the last, so the table loops index the scratch with
+// one pointer increment instead of recomputing num_tables-dependent offsets.
 // Keeping u and the sigmoids here means the later passes evaluate no
 // transcendentals and no token row stays live across the table loops, and
-// staging dL/dz here lets the row gradient sum_l sum_t dL/dz_{l,t} w_{l,t}
-// run as a separate short loop instead of holding its accumulators and plane
-// slices across the P butterflies. Together with reciprocal() below this
-// keeps every instantiation within 64 registers and free of spills.
+// staging dL/dz or h here lets the row gradient sum_l sum_t dL/dz_{l,t}
+// w_{l,t} run as a separate short loop instead of holding its accumulators
+// and plane slices across the corner sums. Together with reciprocal() below
+// this keeps every instantiation within 64 registers and free of spills.
 template <int D, int P, bool kWithCornerGrads>
 struct TokenScratch {
     static constexpr int kCorners = Dims<D, P>::kCorners;
-    __host__ __device__ static int probs(int) { return 0; }
-    __host__ __device__ static int hash(int num_tables) {
-        return round_up4(num_tables * kCorners);
-    }
-    __host__ __device__ static int grad_z(int num_tables) {
-        return hash(num_tables) + round_up4(num_tables * 3 * P);
-    }
-    __host__ __device__ static int corner_grads(int num_tables) {
-        return grad_z(num_tables) + round_up4(num_tables * P);
-    }
-    __host__ __device__ static int stride(int num_tables) {
-        return corner_grads(num_tables) +
-               (kWithCornerGrads ? round_up4(num_tables * kCorners) : 0);
-    }
+    static constexpr int kProbs = 0;
+    static constexpr int kHash = kProbs + round_up4(kCorners);
+    static constexpr int kPlaneGrads = kHash + round_up4(3 * P);
+    static constexpr int kCornerGrads = kPlaneGrads + round_up4(P);
+    static constexpr int kTableFloats = kCornerGrads + (kWithCornerGrads ? round_up4(kCorners) : 0);
+    __host__ __device__ static int stride(int num_tables) { return num_tables * kTableFloats; }
 };
 
 // 1 / x for 0 < x < 2^126, accurate to 1 ulp, without a subroutine call.
@@ -159,41 +171,86 @@ __device__ __forceinline__ void sigmoid_pair_no_call(float z, float& prob_plus,
     prob_minus = z >= 0.0f ? small : large;
 }
 
-// First pass for one table: hashes the token row, stores u, the sigmoids and
-// phi into the warp's scratch, and returns phi[corner]. The arithmetic is
-// that of corner_probability (same dot products, butterfly, tanhf, product
-// order) except for the reciprocal in the sigmoids, so u is bitwise the
-// forward's and phi agrees to a few ulp. Each plane's values go to shared
-// memory as soon as they exist and phi is built as a running product, so
-// little state is live across the next plane's transcendentals.
-template <int D, int P>
-__device__ __forceinline__ float hash_to_scratch(const float (&row)[D / kWarpSize],
-                                                 const float* table_planes, float beta,
-                                                 int lane, int corner, float* table_probs,
-                                                 float* table_hash) {
+// First pass for `num_tables` tables: hashes the token row with the
+// forward's hash and stores u, the sigmoids and phi into the warp's scratch.
+// The dot products and butterflies run plane by plane as in the forward, and
+// lane table * P + t keeps the sum of plane t of `table`. One tanhf and one
+// sigmoid pair per lane then cover all L * P <= 32 planes at once; evaluating
+// them plane by plane would repeat the same value in all 32 lanes. u is
+// bitwise the forward's and, with the reciprocal in the sigmoids, phi agrees
+// to a few ulp: it is the same product in the same plane order, read back
+// from the scratch after the __syncwarp.
+template <int D, int P, typename Scratch>
+__device__ __forceinline__ void hash_planes_to_scratch(const float (&row)[D / kWarpSize],
+                                                       const float* planes_s, float beta,
+                                                       int lane, int corner, int num_tables,
+                                                       float* scratch) {
     constexpr int kVec = D / kWarpSize;
-    float phi = 1.0f;
+    constexpr int kCorners = 1 << P;
+    float plane_sum = 0.0f;
+#pragma unroll 1
+    for (int table = 0; table < num_tables; ++table) {
 #pragma unroll
-    for (int t = 0; t < P; ++t) {
-        float plane_slice[kVec];
-        load_f32_vec<kVec>(table_planes + t * D + lane * kVec, plane_slice);
-        float partial = 0.0f;
+        for (int t = 0; t < P; ++t) {
+            float plane_slice[kVec];
+            load_f32_vec<kVec>(planes_s + (table * P + t) * D + lane * kVec, plane_slice);
+            float partial = 0.0f;
 #pragma unroll
-        for (int j = 0; j < kVec; ++j) partial = fmaf(row[j], plane_slice[j], partial);
-        const float projection = tanhf(warp_allreduce_sum(partial));
-        float prob_plus;
-        float prob_minus;
-        sigmoid_pair_no_call(2.0f * beta * projection, prob_plus, prob_minus);
-        if (lane == t) {
-            table_hash[t] = projection;
-            table_hash[P + t] = prob_plus;
-            table_hash[2 * P + t] = prob_minus;
+            for (int j = 0; j < kVec; ++j) partial = fmaf(row[j], plane_slice[j], partial);
+            const float sum = warp_allreduce_sum(partial);
+            if (lane == table * P + t) plane_sum = sum;
         }
-        const bool plus = (corner >> (P - 1 - t)) & 1;
-        phi *= plus ? prob_plus : prob_minus;
     }
-    if (lane < (1 << P)) table_probs[lane] = phi;
-    return phi;
+    const float projection = tanhf(plane_sum);
+    float prob_plus;
+    float prob_minus;
+    sigmoid_pair_no_call(2.0f * beta * projection, prob_plus, prob_minus);
+    if (lane < num_tables * P) {
+        const int table = lane / P;
+        const int t = lane - table * P;
+        float* table_hash = scratch + table * Scratch::kTableFloats + Scratch::kHash;
+        table_hash[t] = projection;
+        table_hash[P + t] = prob_plus;
+        table_hash[2 * P + t] = prob_minus;
+    }
+    __syncwarp();  // hash written by lanes 0..L*P-1 is read by all lanes
+#pragma unroll 1
+    for (int table = 0; table < num_tables; ++table) {
+        float* table_scratch = scratch + table * Scratch::kTableFloats;
+        const float* table_hash = table_scratch + Scratch::kHash;
+        float phi = 1.0f;
+#pragma unroll
+        for (int t = 0; t < P; ++t) {
+            const bool plus = (corner >> (P - 1 - t)) & 1;
+            phi *= table_hash[(plus ? P : 2 * P) + t];
+        }
+        if (lane < kCorners) table_scratch[Scratch::kProbs + lane] = phi;
+    }
+}
+
+// Whether the first pass hashes one table per call instead of all tables in
+// one. Hashing all tables in one call leaves query_grad_kernel<128, 5> with
+// a few bytes of spills under the 64-register cap (sm_80 and sm_90, nvcc
+// 12.8), so it evaluates the activations once per table instead. The values
+// are the same either way.
+template <int D, int P, bool kQuerySide>
+constexpr bool kHashOneTableAtATime = kQuerySide && D == 128 && P == 5;
+
+template <int D, int P, typename Scratch, bool kOneTableAtATime>
+__device__ __forceinline__ void hash_to_scratch(const float (&row)[D / kWarpSize],
+                                                const float* planes_s, float beta, int lane,
+                                                int corner, int num_tables, float* scratch) {
+    if constexpr (kOneTableAtATime) {
+#pragma unroll 1
+        for (int table = 0; table < num_tables; ++table) {
+            hash_planes_to_scratch<D, P, Scratch>(row, planes_s + table * P * D, beta, lane,
+                                                  corner, 1,
+                                                  scratch + table * Scratch::kTableFloats);
+        }
+    } else {
+        hash_planes_to_scratch<D, P, Scratch>(row, planes_s, beta, lane, corner, num_tables,
+                                              scratch);
+    }
 }
 
 // Copies one head's reduced bucket sums (the L contiguous workspace slices
@@ -219,15 +276,79 @@ __device__ __forceinline__ void load_totals(const float* __restrict__ head_total
     for (int i = threadIdx.x; i < num_tables * P * D; i += kThreads) planes_s[i] = planes[i];
 }
 
-// Pulls one table's corner gradients back through phi and tanh, with u and
-// the sigmoids read from the table's hash scratch ([3][P]):
+// Slot of corner r in the weighted-gradient field: r with its P bits
+// reversed (an involution, so it also maps a slot back to its corner).
+template <int P>
+__host__ __device__ constexpr int corner_tree_slot(int corner) {
+    int slot = 0;
+    for (int bit = 0; bit < P; ++bit) slot |= ((corner >> bit) & 1) << (P - 1 - bit);
+    return slot;
+}
+
+// Sum of value(slot) over kCount consecutive slots, halves first. The
+// butterfly of corner_allreduce_sum adds corners r and r ^ o at offsets
+// o = R / 2 down to 1, so corner bit b is the (P - b)-th level from the top
+// of its tree. With the corners in bit-reversed slots, that is slot bit
+// P - 1 - b, and the butterfly's tree is this halving tree over the slots.
+// Every add rounds on its own. The halves are summed depth first, so slots
+// are visited in order and at most log2(kCount) partial sums are live.
+template <int kCount, int kFirst = 0, typename ValueFn>
+__device__ __forceinline__ float slot_tree_sum(ValueFn&& value) {
+    if constexpr (kCount == 1) {
+        return value(kFirst);
+    } else {
+        // Two statements: `value` may load as it goes and relies on the slot
+        // order, and the order of two call arguments is unspecified.
+        const float low = slot_tree_sum<kCount / 2, kFirst>(value);
+        const float high = slot_tree_sum<kCount / 2, kFirst + kCount / 2>(value);
+        return __fadd_rn(low, high);
+    }
+}
+
+// Pulls the corner gradients of every table back through phi:
+//   h_t = sum_r phi[r] dphi[r] c_{r,t}
+// Lane table * P + t reads the R weighted gradients phi[r] dphi[r] of its
+// table (field kWeighted, corner r at slot corner_tree_slot(r), written by
+// lanes 0..R-1) and stores h_t to the table's plane_grads field. The products
+// and the pairing are those of the butterfly this replaces (a product of
+// weighted gradient and coefficient, then corner_allreduce_sum), with no
+// product fused into an add, so h_t has the same bits, and evaluating it
+// once per lane instead of on all 32 lanes per plane saves the P shuffles
+// and adds of each plane. The slots are read four at a time as the tree
+// reaches them, which keeps the R = 32 case within the register budget.
+template <int P, typename Scratch, int kWeighted>
+__device__ __forceinline__ void hash_grads_to_scratch(float* scratch, int num_tables, int lane) {
+    constexpr int kCorners = 1 << P;
+    constexpr int kChunk = kCorners < 4 ? kCorners : 4;
+    if (lane < num_tables * P) {
+        const int table = lane / P;
+        const int t = lane - table * P;
+        float* table_scratch = scratch + table * Scratch::kTableFloats;
+        const float prob_plus = table_scratch[Scratch::kHash + P + t];
+        const float prob_minus = table_scratch[Scratch::kHash + 2 * P + t];
+        const float* weighted = table_scratch + kWeighted;
+        float chunk[kChunk];
+        table_scratch[Scratch::kPlaneGrads + t] = slot_tree_sum<kCorners>([&](int slot) {
+            if (slot % kChunk == 0) load_f32_vec<kChunk>(weighted + slot, chunk);
+            const int r = corner_tree_slot<P>(slot);
+            return __fmul_rn(chunk[slot % kChunk],
+                             corner_coefficient<P>(prob_plus, prob_minus, r, t));
+        });
+    }
+}
+
+// Query side: pulls one table's corner gradients back through phi and tanh
+// with one butterfly per plane on all lanes, u and the sigmoids read from
+// the table's hash scratch ([3][P]):
 //   h_t = sum_r phi[r] dphi[r] c_{r,t}
 //   dL/dz_t = beta h_t (1 - u_t^2)   -> table_grad_z[t], written by lane t
 //   beta_grad += u_t h_t
 // `weighted_grad` is phi[corner] * dphi[corner] in corner layout. h_t, and so
 // beta_grad and dL/dz_t, is bitwise identical on every lane. 1 - u^2 is one
 // fma: its absolute error stays below 2^-23 even where tanh saturates, which
-// is small against its natural scale of 1.
+// is small against its natural scale of 1. The key side's per-lane sums
+// (hash_grads_to_scratch) push several query_grad_kernel instantiations
+// over 64 registers (nvcc 12.8), so the query side keeps this form.
 template <int P>
 __device__ __forceinline__ void hash_grad_to_scratch(float weighted_grad, const float* table_hash,
                                                      int corner, float beta, int lane,
@@ -245,8 +366,8 @@ __device__ __forceinline__ void hash_grad_to_scratch(float weighted_grad, const 
 
 // Row gradient from the staged dL/dz: grad_row[j] = sum_l sum_t
 // dL/dz_{l,t} w_{l,t}[lane * kVec + j], accumulated table-major, plane-minor.
-template <int D, int P>
-__device__ __forceinline__ void projection_grads_to_row(const float* grad_z_s,
+template <int D, int P, typename Scratch>
+__device__ __forceinline__ void projection_grads_to_row(const float* scratch,
                                                         const float* planes_s, int num_tables,
                                                         int lane,
                                                         float (&grad_row)[D / kWarpSize]) {
@@ -257,7 +378,45 @@ __device__ __forceinline__ void projection_grads_to_row(const float* grad_z_s,
     for (int table = 0; table < num_tables; ++table) {
 #pragma unroll
         for (int t = 0; t < P; ++t) {
-            const float grad_z = grad_z_s[table * P + t];
+            const float grad_z =
+                scratch[table * Scratch::kTableFloats + Scratch::kPlaneGrads + t];
+            float plane_slice[kVec];
+            load_f32_vec<kVec>(planes_s + (table * P + t) * D + lane * kVec, plane_slice);
+#pragma unroll
+            for (int j = 0; j < kVec; ++j) grad_row[j] = fmaf(grad_z, plane_slice[j], grad_row[j]);
+        }
+    }
+}
+
+// Key side: the rest of the chain rule, from u_t and h_t in the scratch:
+//   dL/dz_t = beta h_t (1 - u_t^2)
+//   beta_grad += u_t h_t
+//   grad_row[j] = sum_l sum_t dL/dz_{l,t} w_{l,t}[lane * kVec + j]
+// all table-major, plane-minor. Every lane reads the same values, so
+// beta_grad stays identical on all lanes. 1 - u^2 is one fma: its absolute
+// error stays below 2^-23 even where tanh saturates, which is small against
+// its natural scale of 1.
+template <int D, int P, typename Scratch>
+__device__ __forceinline__ void hash_grads_to_row(const float* scratch,
+                                                  const float* planes_s, float beta,
+                                                  int num_tables, int lane,
+                                                  float (&grad_row)[D / kWarpSize],
+                                                  float& beta_grad) {
+    constexpr int kVec = D / kWarpSize;
+#pragma unroll
+    for (int j = 0; j < kVec; ++j) grad_row[j] = 0.0f;
+#pragma unroll 1
+    for (int table = 0; table < num_tables; ++table) {
+        const float* table_scratch = scratch + table * Scratch::kTableFloats;
+        float projection[P];
+        float hash_grad[P];
+        load_f32_vec<P>(table_scratch + Scratch::kHash, projection);
+        load_f32_vec<P>(table_scratch + Scratch::kPlaneGrads, hash_grad);
+#pragma unroll
+        for (int t = 0; t < P; ++t) {
+            beta_grad = fmaf(projection[t], hash_grad[t], beta_grad);
+            const float grad_z =
+                beta * hash_grad[t] * fmaf(-projection[t], projection[t], 1.0f);
             float plane_slice[kVec];
             load_f32_vec<kVec>(planes_s + (table * P + t) * D + lane * kVec, plane_slice);
 #pragma unroll
@@ -301,7 +460,6 @@ __global__ void __launch_bounds__(kThreads, kMinBlocksPerSm)
     constexpr int kCorners = Dims<D, P>::kCorners;
     constexpr int kVec = Dims<D, P>::kVec;
     constexpr int kBucketFloats = kCorners * D;
-    constexpr int kHashFloats = 3 * P;
 
     extern __shared__ __align__(16) float smem[];
     __shared__ float warp_beta_s[kWarps];
@@ -314,10 +472,8 @@ __global__ void __launch_bounds__(kThreads, kMinBlocksPerSm)
     const int lane = threadIdx.x % kWarpSize;
     const int corner = lane & (kCorners - 1);
     float* scratch = smem + Layout::scratch(num_tables) + warp * Scratch::stride(num_tables);
-    float* probs_s = scratch + Scratch::probs(num_tables);                // [L][R]
-    float* hash_s = scratch + Scratch::hash(num_tables);                  // [L][3][P]
-    float* grad_z_s = scratch + Scratch::grad_z(num_tables);              // [L][P]
-    float* corner_grads_s = scratch + Scratch::corner_grads(num_tables);  // [L][R]
+    float* lane_scratch = scratch + corner;  // this lane's corner in the table blocks
+    const float* lane_mass = mass_s + corner;
 
     load_totals<D, P>(totals + static_cast<size_t>(bh) * num_tables * Dims<D, P>::kSliceFloats,
                       planes, num_tables, buckets_s, mass_s, planes_s);
@@ -337,11 +493,8 @@ __global__ void __launch_bounds__(kThreads, kMinBlocksPerSm)
         {
             float query[kVec];
             load_bf16_vec<kVec>(queries + row, query);
-#pragma unroll 1
-            for (int table = 0; table < num_tables; ++table) {
-                hash_to_scratch<D, P>(query, planes_s + table * P * D, beta, lane, corner,
-                                      probs_s + table * kCorners, hash_s + table * kHashFloats);
-            }
+            hash_to_scratch<D, P, Scratch, kHashOneTableAtATime<D, P, true>>(
+                query, planes_s, beta, lane, corner, num_tables, scratch);
         }
         float grad[kVec];
         load_bf16_vec<kVec>(grad_out + row, grad);
@@ -363,10 +516,10 @@ __global__ void __launch_bounds__(kThreads, kMinBlocksPerSm)
                 for (int j = 0; j < kVec; ++j) dot = fmaf(bucket[j], grad[j], dot);
                 return dot;
             });
-            const int slot = table * kCorners + corner;
-            if (lane < kCorners) corner_grads_s[slot] = corner_grad;
-            const float phi = probs_s[slot];
-            den_partial = fmaf(phi, mass_s[slot], den_partial);
+            float* table_lane = lane_scratch + table * Scratch::kTableFloats;
+            if (lane < kCorners) table_lane[Scratch::kCornerGrads] = corner_grad;
+            const float phi = table_lane[Scratch::kProbs];
+            den_partial = fmaf(phi, lane_mass[table * kCorners], den_partial);
             grad_num_partial = fmaf(phi, corner_grad, grad_num_partial);
         }
 
@@ -378,20 +531,23 @@ __global__ void __launch_bounds__(kThreads, kMinBlocksPerSm)
         const float grad_num = corner_allreduce_sum<P>(grad_num_partial);
         const float inv_den = den == 0.0f ? 0.0f : reciprocal(den);
         const float grad_den = -(grad_num * inv_den) * inv_den;
-        __syncwarp();  // corner_grads_s written by lanes 0..R-1 is read by all lanes
+        __syncwarp();  // corner_grads written by lanes 0..R-1 is read by all lanes
 
         // Pass 3: dphi = y / Den + A dDen, then back through phi and tanh.
 #pragma unroll 1
         for (int table = 0; table < num_tables; ++table) {
-            const int slot = table * kCorners + corner;
-            const float grad_phi = fmaf(corner_grads_s[slot], inv_den, mass_s[slot] * grad_den);
-            hash_grad_to_scratch<P>(probs_s[slot] * grad_phi, hash_s + table * kHashFloats, corner,
-                                    beta, lane, grad_z_s + table * P, beta_grad);
+            float* table_scratch = scratch + table * Scratch::kTableFloats;
+            const float* table_lane = lane_scratch + table * Scratch::kTableFloats;
+            const float grad_phi = fmaf(table_lane[Scratch::kCornerGrads], inv_den,
+                                        lane_mass[table * kCorners] * grad_den);
+            hash_grad_to_scratch<P>(table_lane[Scratch::kProbs] * grad_phi,
+                                    table_scratch + Scratch::kHash, corner, beta, lane,
+                                    table_scratch + Scratch::kPlaneGrads, beta_grad);
         }
-        __syncwarp();  // grad_z_s written by lanes 0..P-1 is read by all lanes
+        __syncwarp();  // grad_z written by lanes 0..P-1 is read by all lanes
 
         float grad_query[kVec];
-        projection_grads_to_row<D, P>(grad_z_s, planes_s, num_tables, lane, grad_query);
+        projection_grads_to_row<D, P, Scratch>(scratch, planes_s, num_tables, lane, grad_query);
         store_bf16_vec<kVec>(grad_queries + row, grad_query);
         if (lane == 0) {
             token_weights[static_cast<size_t>(bh) * seq_len + token] =
@@ -423,7 +579,6 @@ __global__ void __launch_bounds__(kThreads, kMinBlocksPerSm)
     constexpr int kCorners = Dims<D, P>::kCorners;
     constexpr int kVec = Dims<D, P>::kVec;
     constexpr int kBucketFloats = kCorners * D;
-    constexpr int kHashFloats = 3 * P;
 
     extern __shared__ __align__(16) float smem[];
     __shared__ float warp_beta_s[kWarps];
@@ -435,10 +590,8 @@ __global__ void __launch_bounds__(kThreads, kMinBlocksPerSm)
     const int warp = threadIdx.x / kWarpSize;
     const int lane = threadIdx.x % kWarpSize;
     const int corner = lane & (kCorners - 1);
+    const int tree_slot = corner_tree_slot<P>(corner);
     float* scratch = smem + Layout::scratch(num_tables) + warp * Scratch::stride(num_tables);
-    float* probs_s = scratch + Scratch::probs(num_tables);  // [L][R]
-    float* hash_s = scratch + Scratch::hash(num_tables);    // [L][3][P]
-    float* grad_z_s = scratch + Scratch::grad_z(num_tables);  // [L][P]
 
     load_totals<D, P>(
         grad_totals + static_cast<size_t>(bh) * num_tables * Dims<D, P>::kSliceFloats, planes,
@@ -458,29 +611,34 @@ __global__ void __launch_bounds__(kThreads, kMinBlocksPerSm)
             float key[kVec];
             load_bf16_vec<kVec>(keys + row, key);
             // Pass 1: hash every table; the key row is not needed afterwards.
-#pragma unroll 1
-            for (int table = 0; table < num_tables; ++table) {
-                hash_to_scratch<D, P>(key, planes_s + table * P * D, beta, lane, corner,
-                                      probs_s + table * kCorners, hash_s + table * kHashFloats);
-            }
+            hash_to_scratch<D, P, Scratch, kHashOneTableAtATime<D, P, false>>(
+                key, planes_s, beta, lane, corner, num_tables, scratch);
         }
         __syncwarp();  // every lane reads all R probabilities below
 
         // Pass 2, per table, one sweep over dB_l: dv += phi[r] dB_l[r] and the
-        // partials of dB_l[r] . v, then dphi[r] = dB_l[r] . v + dA_l[r] and
-        // the chain rule back to dL/dz. Lane owns columns
-        // [lane * kVec, lane * kVec + kVec) of dk and dv.
+        // partials of dB_l[r] . v, then dphi[r] = dB_l[r] . v + dA_l[r], and
+        // phi[r] dphi[r] replaces phi[r], in its tree slot, for the chain rule.
+        // Lane owns columns [lane * kVec, lane * kVec + kVec) of dk and dv.
         float grad_value[kVec];
 #pragma unroll
         for (int j = 0; j < kVec; ++j) grad_value[j] = 0.0f;
 #pragma unroll 1
         for (int table = 0; table < num_tables; ++table) {
-            const float* table_probs = probs_s + table * kCorners;
+            float* table_probs = scratch + table * Scratch::kTableFloats + Scratch::kProbs;
             const float* table_buckets = buckets_s + table * kBucketFloats + lane * kVec;
+            // phi of four corners at a time; r is a constant after unrolling.
+            float probs_chunk[4];
             const float corner_grad = corner_reduce_scatter<P>(lane, [&](int r) {
                 float bucket[kVec];
                 load_f32_vec<kVec>(table_buckets + r * D, bucket);
-                const float phi_r = table_probs[r];
+                float phi_r;
+                if constexpr (kCorners >= 4) {
+                    if (r % 4 == 0) load_f32_vec<4>(table_probs + r, probs_chunk);
+                    phi_r = probs_chunk[r % 4];
+                } else {
+                    phi_r = table_probs[r];
+                }
                 float dot = 0.0f;
 #pragma unroll
                 for (int j = 0; j < kVec; ++j) {
@@ -490,13 +648,17 @@ __global__ void __launch_bounds__(kThreads, kMinBlocksPerSm)
                 return dot;
             });
             const float grad_phi = corner_grad + mass_s[table * kCorners + corner];
-            hash_grad_to_scratch<P>(table_probs[corner] * grad_phi, hash_s + table * kHashFloats,
-                                    corner, beta, lane, grad_z_s + table * P, beta_grad);
+            const float weighted_grad = table_probs[corner] * grad_phi;
+            __syncwarp();  // every lane has read this table's probs
+            if (lane < kCorners) table_probs[tree_slot] = weighted_grad;
         }
-        __syncwarp();  // grad_z_s written by lanes 0..P-1 is read by all lanes
+        __syncwarp();  // the weighted gradients are read by lanes l * P + t
+        hash_grads_to_scratch<P, Scratch, Scratch::kProbs>(scratch, num_tables, lane);
+        __syncwarp();  // plane_grads written by lanes 0..L*P-1 is read by all lanes
 
         float grad_key[kVec];
-        projection_grads_to_row<D, P>(grad_z_s, planes_s, num_tables, lane, grad_key);
+        hash_grads_to_row<D, P, Scratch>(scratch, planes_s, beta, num_tables, lane, grad_key,
+                                         beta_grad);
         store_bf16_vec<kVec>(grad_keys + row, grad_key);
         store_bf16_vec<kVec>(grad_values + row, grad_value);
         __syncwarp();  // scratch is rewritten by the next token
@@ -530,9 +692,9 @@ __global__ void __launch_bounds__(kThreads)
 
 // Sets the dynamic shared memory limit when a launch needs more than the
 // default. The 48 KB default bounds static plus dynamic shared memory, and
-// both per-token kernels also hold warp_beta_s statically, so a dynamic size
-// of exactly 48 KB (D = 64, P = 5, L = 4 in query_grad_kernel) already needs
-// the opt-in.
+// both per-token kernels also hold warp_beta_s statically, so it counts
+// toward the check (a dynamic size of exactly 48 KB already needs the
+// opt-in).
 template <typename Kernel>
 cudaError_t opt_in_dynamic_smem(Kernel* kernel, size_t smem_bytes) {
     constexpr size_t kStaticSmemBytes = kWarps * sizeof(float);  // warp_beta_s

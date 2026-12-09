@@ -54,7 +54,7 @@ CASES = [
     (1, 65, 128, 4, 3),     # L = 3 (state size not a multiple of the pass size), sub-chunk tail
     (4, 20000, 64, 4, 4),   # multi-level reduce / several tiles per stream
     (1, 2049, 128, 4, 4),   # largest d = 128 causal footprint that fits a 99 KB opt-in GPU (C = 32), tile tail
-    (1, 100, 64, 5, 4),     # largest causal v2a footprint that fits 99 KB (84224 bytes, C = 32), sub-chunk tail
+    (1, 100, 64, 5, 4),     # largest causal v2a footprint that fits 99 KB (84992 bytes, C = 32), sub-chunk tail
     (1, 300, 128, 5, 2),    # causal v2b with 16-warp CTAs in both kernels (d = 128, P = 5), sub-chunk tail
 ]
 

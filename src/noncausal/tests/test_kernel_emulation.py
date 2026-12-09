@@ -6,15 +6,19 @@ of kernels/race_fwd.cu that can be checked without one:
   - the stage slots cover every token of a tile once,
   - the fan-in-8 reduce schedule adds every tile exactly once, for any count,
   - the query kernel's shared-memory regions are aligned, disjoint and fit
-    the smallest opt-in limit of the supported GPUs,
+    the smallest opt-in limit of the supported GPUs, its warps' token pairs
+    cover every token once, and its phi vector reads are aligned,
+  - the hash's lane placement (one lane per (token, table, plane) evaluates
+    tanh and the sigmoid pair, then the pairs are shuffled to the corner
+    lanes) gives bitwise the same phi as evaluating every plane in place,
   - the full pipeline in fp32 through the real workspace layout matches the
     fp64 reference well inside the tolerance the CUDA tests use,
   - the same for the tensor-core path (race_fwd_tc.cu): its data flow with
     bf16 phi, hi + lo planes and buckets, and fp32 accumulation stays within
     the derived tensor-core bound, and its fp32 part within the fp32 atol.
 
-The constants and formulas below mirror race_fwd.cu, race_fwd_tc.cu and
-race_fwd.h and must be kept in sync with them.
+The constants and formulas below mirror race_fwd.cu, race_fwd_tc.cu,
+race_internal.cuh and race_fwd.h and must be kept in sync with them.
 """
 from __future__ import annotations
 
@@ -36,9 +40,14 @@ from reference import bucket_sums, race_forward_reference
 THREADS = 256
 WARPS = THREADS // 32
 STAGE_TOKENS = 16
+STAGE_TOKENS_PER_WARP = STAGE_TOKENS // WARPS
+MAX_TABLES = 4
 BUILD_TILE_TOKENS = 2048
 REDUCE_FAN_IN = 8
 SM89_MAX_DYNAMIC_SMEM_BYTES = 99 * 1024  # smallest opt-in limit among sm_80/89/90
+# Query pass tiles race_query accepts: powers of two in [32, 1024].
+QUERY_TILES = [32, 64, 128, 256, 512, 1024]
+QUERY_PAIR_TOKENS = 2  # kQueryPairTokens: tokens a query_kernel warp handles per step
 
 HEAD_DIMS = [64, 128]
 PLANE_COUNTS = [1, 2, 3, 4, 5]
@@ -143,7 +152,7 @@ def query_smem_regions(head_dim: int, num_planes: int, num_tables: int) -> list[
     buckets = (0, num_tables * corners * head_dim)
     mass = (buckets[1], num_tables * corners)
     planes = (mass[0] + round_up4(mass[1]), num_tables * num_planes * head_dim)
-    probs = (planes[0] + planes[1], WARPS * round_up4(num_tables * corners))
+    probs = (planes[0] + planes[1], WARPS * QUERY_PAIR_TOKENS * round_up4(num_tables * corners))
     return [buckets, mass, planes, probs]
 
 
@@ -158,6 +167,74 @@ def test_query_smem_layout(head_dim, num_planes, num_tables):
         assert offset % 4 == 0, "float4 accesses need 16-byte aligned regions"
     total_bytes = 4 * (regions[-1][0] + regions[-1][1])
     assert total_bytes <= SM89_MAX_DYNAMIC_SMEM_BYTES
+
+
+def query_token_owners(seq_len: int, tile_tokens: int, warps: int) -> list[list[tuple]]:
+    """(CTA, warp, step, slot, pair size) that handles each token, mirroring query_kernel's loops."""
+    owners: list[list[tuple]] = [[] for _ in range(seq_len)]
+    for cta in range(-(-seq_len // tile_tokens)):
+        tile_begin = cta * tile_tokens
+        tile_end = min(seq_len, tile_begin + tile_tokens)
+        for warp in range(warps):
+            starts = range(tile_begin + warp, tile_end, QUERY_PAIR_TOKENS * warps)
+            for step, token in enumerate(starts):
+                second = token + warps
+                if second < tile_end:
+                    owners[token].append((cta, warp, step, 0, 2))
+                    owners[second].append((cta, warp, step, 1, 2))
+                else:
+                    owners[token].append((cta, warp, step, 0, 1))
+    return owners
+
+
+@pytest.mark.parametrize("tile_tokens", QUERY_TILES)
+@pytest.mark.parametrize("seq_len", [1, 7, 31, 33, 1000, 1023, 1025, 2049, 3 * 1024 + 517])
+def test_query_tokens_covered_once(tile_tokens, seq_len):
+    # Any tile gives the same output only if every token is handled by
+    # exactly one warp, and never by a CTA outside its tile.
+    owners = query_token_owners(seq_len, tile_tokens, WARPS)
+    assert all(len(o) == 1 for o in owners)
+    for token, ((cta, _, _, _, _),) in enumerate(owners):
+        assert cta == token // tile_tokens
+
+
+@pytest.mark.parametrize("tile_tokens", QUERY_TILES)
+def test_query_pair_tails(tile_tokens):
+    # A warp pairs (token, token + warps). Only the last step of a warp in the
+    # last tile can be a single token, and that happens exactly when the
+    # pair's second token is past the tile end.
+    warps = WARPS
+    for seq_len in sorted({1, warps - 1, warps, warps + 1, 2 * warps - 1, 2 * warps + 1,
+                           tile_tokens - 1, tile_tokens, tile_tokens + 1,
+                           tile_tokens + warps + 1, 3 * tile_tokens + 2 * warps - 1} - {0}):
+        owners = query_token_owners(seq_len, tile_tokens, warps)
+        assert all(len(o) == 1 for o in owners), seq_len
+        last_tile = (seq_len - 1) // tile_tokens
+        for token, ((cta, warp, step, slot, size),) in enumerate(owners):
+            tile_begin = cta * tile_tokens
+            tile_end = min(seq_len, tile_begin + tile_tokens)
+            assert token == tile_begin + warp + step * QUERY_PAIR_TOKENS * warps + slot * warps
+            if size == 1:
+                assert cta == last_tile and token + warps >= tile_end, (seq_len, token)
+            else:
+                partner = token + warps if slot == 0 else token - warps
+                assert owners[partner][0][:3] == (cta, warp, step)
+
+
+@pytest.mark.parametrize("num_planes", PLANE_COUNTS)
+@pytest.mark.parametrize("num_tables", [1, 2, 3, 4])
+def test_query_phi_vector_reads_are_aligned(num_planes, num_tables):
+    # The numerator reads phi of min(4, R) corners at once: float4, or float2
+    # at P = 1. Each slot starts at a multiple of 4 floats past an aligned
+    # region, so every read start must be a multiple of the read width.
+    corners = 1 << num_planes
+    group = min(4, corners)
+    stride = (num_tables * corners + 3) & ~3
+    for slot in range(QUERY_PAIR_TOKENS):
+        for table in range(num_tables):
+            for first in range(0, corners, group):
+                assert (slot * stride + table * corners + first) % group == 0
+                assert first + group <= corners
 
 
 def butterfly_sum(x: torch.Tensor) -> torch.Tensor:
@@ -175,28 +252,176 @@ def sigmoid_pair_fp32(z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.where(z >= 0, large, small), torch.where(z >= 0, small, large)
 
 
-def corner_probs_fp32(x: torch.Tensor, W: torch.Tensor, beta: float) -> torch.Tensor:
-    """fp32 corner probabilities in the kernels' order. x [BH, N, D] -> [BH, N, L, R].
+def plane_projections_fp32(x: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
+    """plane_projection for every plane. x [..., D] -> [..., L, P], before the tanh.
 
     Each lane sums its D/32 products serially, then the warp butterfly adds
-    the 32 lane partials; the Bernoulli product runs over planes in order.
+    the 32 lane partials; every lane receives the same bits.
     """
     head_dim = x.shape[-1]
-    num_planes = W.shape[1]
     vec = head_dim // 32
-    products = x[:, :, None, None, :] * W  # [BH, N, L, P, D]
+    products = x[..., None, None, :] * W  # [..., L, P, D]
     lane_parts = products.reshape(*products.shape[:-1], 32, vec)
     partial = lane_parts[..., 0]
     for j in range(1, vec):
         partial = partial + lane_parts[..., j]
-    u = torch.tanh(butterfly_sum(partial))
-    prob_plus, prob_minus = sigmoid_pair_fp32(2.0 * beta * u)
+    return butterfly_sum(partial)
+
+
+def sigmoid_pairs_fp32(projection: torch.Tensor, beta: float) -> tuple[torch.Tensor, torch.Tensor]:
+    return sigmoid_pair_fp32(2.0 * beta * torch.tanh(projection))
+
+
+def bernoulli_products_fp32(prob_plus: torch.Tensor, prob_minus: torch.Tensor) -> torch.Tensor:
+    """[..., P] sigmoid pairs -> [..., R] corner probabilities, planes multiplied in order."""
+    num_planes = prob_plus.shape[-1]
     corners = torch.arange(1 << num_planes)
-    phi = torch.ones(*u.shape[:-1], 1 << num_planes)
+    phi = torch.ones(*prob_plus.shape[:-1], 1 << num_planes)
     for t in range(num_planes):
         plus = ((corners >> (num_planes - 1 - t)) & 1).bool()
         phi = phi * torch.where(plus, prob_plus[..., t : t + 1], prob_minus[..., t : t + 1])
     return phi
+
+
+def corner_probs_fp32(x: torch.Tensor, W: torch.Tensor, beta: float) -> torch.Tensor:
+    """fp32 corner probabilities in the kernels' order. x [BH, N, D] -> [BH, N, L, R]."""
+    prob_plus, prob_minus = sigmoid_pairs_fp32(plane_projections_fp32(x, W), beta)
+    return bernoulli_products_fp32(prob_plus, prob_minus)
+
+
+def by_value(fn, x: torch.Tensor):
+    """fn(x) for an elementwise fn, evaluated once per distinct value of x.
+
+    CPU torch runs the vectorized body and the scalar tail of an elementwise op
+    with different code (SLEEF and libm on some builds), which can differ in the
+    last bit, so the result for a value could depend on where it sits in the
+    tensor. The bit-level comparisons below must not depend on that.
+    """
+    values, inverse = torch.unique(x, return_inverse=True)
+    return tuple(out[inverse] for out in fn(values))
+
+
+def hash_lane(token: int, table: int, plane: int, num_tables: int, num_planes: int) -> int:
+    """Lane that evaluates tanh and the sigmoid pair of (token, table, plane).
+
+    query_kernel hashes one token and all L tables per warp (table * P + t);
+    stage_tokens hashes the warp's STAGE_TOKENS_PER_WARP tokens for one table
+    (i * P + t).
+    """
+    return (token * num_tables + table) * num_planes + plane
+
+
+def warp_hash_fp32(rows: torch.Tensor, W: torch.Tensor, beta: float) -> torch.Tensor:
+    """Lane-level fp32 emulation of hashing the tokens a warp handles together.
+
+    rows [M, T, D]: M independent warps, each hashing T token rows. W [L, P, D].
+    Returns phi [M, T, L, 32] as each lane computes it; lanes r >= R are
+    discarded by the kernels.
+    """
+    num_warps, num_tokens, _ = rows.shape
+    num_tables, num_planes, _ = W.shape
+    lanes = torch.arange(32)
+    u = plane_projections_fp32(rows, W)  # [M, T, L, P], identical in every lane
+
+    projection = torch.zeros(num_warps, 32)
+    for i in range(num_tokens):
+        for table in range(num_tables):
+            for t in range(num_planes):
+                lane = hash_lane(i, table, t, num_tables, num_planes)
+                projection = torch.where(lanes == lane, u[:, i, table, t, None], projection)
+    prob_plus, prob_minus = by_value(lambda p: sigmoid_pairs_fp32(p, beta), projection)
+
+    corner = lanes & ((1 << num_planes) - 1)
+    phi = torch.empty(num_warps, num_tokens, num_tables, 32)
+    for i in range(num_tokens):
+        for table in range(num_tables):
+            first_lane = hash_lane(i, table, 0, num_tables, num_planes)
+            product = torch.ones(num_warps, 32)
+            for t in range(num_planes):
+                plus = ((corner >> (num_planes - 1 - t)) & 1).bool()
+                source = first_lane + t  # __shfl_sync source lane
+                product = product * torch.where(
+                    plus, prob_plus[:, source, None], prob_minus[:, source, None]
+                )
+            phi[:, i, table] = product
+    return phi
+
+
+def per_plane_hash_fp32(rows: torch.Tensor, W: torch.Tensor, beta: float) -> torch.Tensor:
+    """corner_probs_fp32 with the activation evaluated by value. [M, T, D] -> [M, T, L, R]."""
+    prob_plus, prob_minus = by_value(
+        lambda p: sigmoid_pairs_fp32(p, beta), plane_projections_fp32(rows, W)
+    )
+    return bernoulli_products_fp32(prob_plus, prob_minus)
+
+
+@pytest.mark.parametrize("num_planes", PLANE_COUNTS)
+@pytest.mark.parametrize("num_tables", [1, 2, 3, 4])
+def test_query_hash_lanes_are_distinct_warp_lanes(num_planes, num_tables):
+    lanes = [
+        hash_lane(0, table, t, num_tables, num_planes)
+        for table in range(num_tables)
+        for t in range(num_planes)
+    ]
+    planes = range(num_planes)
+    assert lanes == [table * num_planes + t for table in range(num_tables) for t in planes]
+    assert len(set(lanes)) == len(lanes)
+    assert max(lanes) < 32
+    assert max(PLANE_COUNTS) * MAX_TABLES <= 32
+
+
+@pytest.mark.parametrize("num_planes", PLANE_COUNTS)
+def test_stage_hash_lanes_are_distinct_warp_lanes(num_planes):
+    lanes = [
+        hash_lane(i, 0, t, 1, num_planes)
+        for i in range(STAGE_TOKENS_PER_WARP)
+        for t in range(num_planes)
+    ]
+    planes = range(num_planes)
+    assert lanes == [i * num_planes + t for i in range(STAGE_TOKENS_PER_WARP) for t in planes]
+    assert len(set(lanes)) == len(lanes)
+    assert max(lanes) < 32
+    assert max(PLANE_COUNTS) * STAGE_TOKENS_PER_WARP <= 32
+
+
+@pytest.mark.parametrize("beta", [1.0 / 8.0, 1.0, 4.0])
+@pytest.mark.parametrize("num_tables", [1, 2, 3, 4])
+@pytest.mark.parametrize("num_planes", PLANE_COUNTS)
+@pytest.mark.parametrize("head_dim", HEAD_DIMS)
+def test_query_lane_hash_is_bitwise_per_plane_hash(head_dim, num_planes, num_tables, beta):
+    q, _, _, W = make_bf16_inputs(
+        hash((head_dim, num_planes, num_tables)) % 2**31, 1, 64, 1, head_dim, num_tables, num_planes
+    )
+    rows = q.float().reshape(64, 1, head_dim)  # 64 warps, one query token each
+    corners = 1 << num_planes
+    phi = warp_hash_fp32(rows, W, beta)
+    assert torch.isfinite(phi).all(), "lanes past L * P must stay finite"
+    expected = per_plane_hash_fp32(rows, W, beta)
+    assert torch.equal(phi[..., :corners], expected)
+    # The per-value activation is only a guard against torch's layout effects.
+    assert torch.allclose(expected, corner_probs_fp32(rows, W, beta), rtol=1e-6, atol=0)
+
+
+@pytest.mark.parametrize("beta", [1.0 / 8.0, 4.0])
+@pytest.mark.parametrize("num_planes", PLANE_COUNTS)
+@pytest.mark.parametrize("head_dim", HEAD_DIMS)
+def test_stage_lane_hash_is_bitwise_per_plane_hash(head_dim, num_planes, beta):
+    _, k, _, W = make_bf16_inputs(
+        hash((head_dim, num_planes)) % 2**31, 1, 64, STAGE_TOKENS_PER_WARP, head_dim, 1, num_planes
+    )
+    rows = k.float().reshape(64, STAGE_TOKENS_PER_WARP, head_dim)
+    corners = 1 << num_planes
+    expected = per_plane_hash_fp32(rows, W, beta)
+    assert torch.equal(warp_hash_fp32(rows, W, beta)[..., :corners], expected)
+
+    # A stage that ends inside the warp: slot 1 is past tile_end and its key row
+    # is zero, so its lanes see a projection of 0. That phi is finite (the kernel
+    # then replaces it with 0) and slot 0 is unaffected.
+    rows[:, 1] = 0.0
+    phi = warp_hash_fp32(rows, W, beta)
+    assert torch.isfinite(phi).all()
+    assert torch.equal(phi[:, 0, ..., :corners], expected[:, 0])
+    assert (phi[:, 1, ..., :corners] == 0.5**num_planes).all()
 
 
 def build_tile_partials(phi_k: torch.Tensor, values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

@@ -58,6 +58,8 @@ namespace wmma = nvcuda::wmma;
 
 using detail::bf16;
 using detail::dispatch_shape;
+using detail::is_valid_query_launch;
+using detail::kMinQueryTileTokens;
 using detail::kThreads;
 using detail::kWarps;
 using detail::token_row_offset;
@@ -84,7 +86,8 @@ constexpr int kStaticSmemLimit = 48 * 1024;
 constexpr int kMinBlocksPerSm = 1;
 
 static_assert(kThreads == 256 && kWarps == 8, "the warp mappings below assume 8 warps");
-static_assert(kBuildTileTokens % kTcStageTokens == 0 && kQueryTileTokens % kTcStageTokens == 0,
+static_assert(kBuildTileTokens % kTcStageTokens == 0 && kQueryTileTokens % kTcStageTokens == 0 &&
+                  kMinQueryTileTokens % kTcStageTokens == 0,
               "tiles must split into whole stages");
 
 __host__ __device__ constexpr int round_up(int n, int multiple) {
@@ -596,7 +599,7 @@ template <int D, int P, int L>
 __global__ void __launch_bounds__(kThreads, kMinBlocksPerSm)
     query_tc_kernel(const bf16* __restrict__ queries, const float* __restrict__ planes,
                     const float* __restrict__ beta_ptr, const float* __restrict__ totals,
-                    bf16* __restrict__ out, int seq_len) {
+                    bf16* __restrict__ out, int seq_len, int tile_tokens) {
     using T = TcDims<D, P, L>;
     using Layout = QueryTcSmem<D, P, L>;
     __shared__ __align__(kSmemRegionAlign) unsigned char smem[Layout::kBytes];
@@ -612,8 +615,8 @@ __global__ void __launch_bounds__(kThreads, kMinBlocksPerSm)
     const int bh = blockIdx.y;
     const int warp = threadIdx.x / kWarpSize;
     const int lane = threadIdx.x % kWarpSize;
-    const int tile_begin = blockIdx.x * kQueryTileTokens;
-    const int tile_end = min(seq_len, tile_begin + kQueryTileTokens);
+    const int tile_begin = blockIdx.x * tile_tokens;
+    const int tile_end = min(seq_len, tile_begin + tile_tokens);
     const int num_stages = ceil_div_c(tile_end - tile_begin, kTcStageTokens);
 
     const bf16* query_rows = queries + token_row_offset(bh, 0, seq_len, D);
@@ -782,29 +785,36 @@ cudaError_t race_bucket_build_tc(const bf16* k, const bf16* v, const float* plan
 
 cudaError_t race_query_tc(const bf16* q, const float* planes, const float* beta,
                           const float* workspace, bf16* out, const ForwardShape& shape,
-                          cudaStream_t stream) {
-    if (!is_supported(shape) || !is_tc_aligned(q) || !is_tc_aligned(out)) {
+                          cudaStream_t stream, const QueryLaunch& launch) {
+    // Every valid tile is a multiple of kTcStageTokens, so the stage groups
+    // are the same token groups for every tile size.
+    if (!is_supported(shape) || !is_tc_aligned(q) || !is_tc_aligned(out) ||
+        !is_valid_query_launch(launch)) {
         return cudaErrorInvalidValue;
     }
-    const dim3 grid(ceil_div_c(shape.seq_len, kQueryTileTokens), shape.batch_heads);
     return dispatch_shape_tables(shape, [&](auto dim, auto planes_count, auto tables) {
         constexpr int D = decltype(dim)::value;
         constexpr int P = decltype(planes_count)::value;
         constexpr int L = decltype(tables)::value;
+        // Smaller tiles were slower here on the L4 even at small N, so the
+        // automatic tile is always the largest.
+        const int tile_tokens = launch.tile_tokens == 0 ? kQueryTileTokens : launch.tile_tokens;
+        const dim3 grid(ceil_div_c(shape.seq_len, tile_tokens), shape.batch_heads);
         query_tc_kernel<D, P, L><<<grid, kThreads, 0, stream>>>(q, planes, beta, workspace, out,
-                                                                shape.seq_len);
+                                                                shape.seq_len, tile_tokens);
         return cudaGetLastError();
     });
 }
 
 cudaError_t race_forward_tc(const bf16* q, const bf16* k, const bf16* v, const float* planes,
                             const float* beta, float* workspace, bf16* out,
-                            const ForwardShape& shape, cudaStream_t stream) {
+                            const ForwardShape& shape, cudaStream_t stream,
+                            const QueryLaunch& launch) {
     cudaError_t err = race_bucket_build_tc(k, v, planes, beta, workspace, shape, stream);
     if (err != cudaSuccess) return err;
     err = race_bucket_reduce(workspace, shape, stream);
     if (err != cudaSuccess) return err;
-    return race_query_tc(q, planes, beta, workspace, out, shape, stream);
+    return race_query_tc(q, planes, beta, workspace, out, shape, stream, launch);
 }
 
 }  // namespace race

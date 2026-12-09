@@ -5,6 +5,10 @@ way test_kernel_emulation.py mirrors the forward:
   - corner_reduce_scatter, run lane by lane, delivers the sum of partial(r)
     for r = lane & (R - 1) on every lane and calls partial in order 0..R-1,
   - corner_allreduce_sum sums one copy of the R corner values,
+  - the key side's serial h_t sum (hash_grads_to_scratch: bit-reversed
+    slots, slot_tree_sum) gives bitwise the butterfly sum it replaced,
+  - the first pass, with one lane per (table, plane) for the activations,
+    gives bitwise the same u, sigmoids and phi as evaluating them per plane,
   - the per-token kernels' shared-memory layouts are aligned, disjoint and
     fit the smallest opt-in limit, and the backward workspace regions are
     aligned and disjoint,
@@ -16,6 +20,7 @@ The constants and formulas below mirror race_bwd.cu and must be kept in sync.
 """
 from __future__ import annotations
 
+import numpy as np
 import pytest
 import torch
 
@@ -137,39 +142,150 @@ def test_corner_allreduce_sums_one_copy(num_planes):
     assert values == [float((1 << corners) - 1)] * 32
 
 
+def corner_tree_slot(corner: int, num_planes: int) -> int:
+    """corner_tree_slot in race_bwd.cu: the P bits of the corner reversed."""
+    return int(format(corner, f"0{num_planes}b")[::-1], 2) if num_planes else 0
+
+
+def slot_tree_sum(value, count: int, first: int = 0) -> np.float32:
+    """slot_tree_sum in race_bwd.cu: halves first, each add rounded to fp32."""
+    if count == 1:
+        return value(first)
+    return np.float32(slot_tree_sum(value, count // 2, first)
+                      + slot_tree_sum(value, count // 2, first + count // 2))
+
+
+def chain_rule_inputs(rng, num_planes: int):
+    """Weighted corner gradients over a wide exponent range, so that sums in a
+    different order round differently, and the sigmoid pair of one plane."""
+    corners = 1 << num_planes
+    weighted = (rng.standard_normal(corners) * 2.0 ** rng.integers(-12, 12, corners))
+    z = np.float32(rng.standard_normal() * 4.0)
+    e = np.float32(np.exp(-abs(z)))
+    large = np.float32(np.float32(1.0) / np.float32(1.0 + e))
+    small = np.float32(e * large)
+    prob_plus, prob_minus = (large, small) if z >= 0 else (small, large)
+    return weighted.astype(np.float32), prob_plus, prob_minus
+
+
+def corner_coefficients(prob_plus, prob_minus, num_planes: int, plane: int) -> np.ndarray:
+    """corner_coefficient for every corner, fp32."""
+    corners = np.arange(1 << num_planes)
+    plus = ((corners >> (num_planes - 1 - plane)) & 1).astype(bool)
+    return np.where(plus, np.float32(2.0) * prob_minus,
+                    np.float32(-2.0) * prob_plus).astype(np.float32)
+
+
+@pytest.mark.parametrize("num_planes", PLANE_COUNTS)
+def test_hash_grad_tree_sum_matches_butterfly(num_planes):
+    """h_t as the old kernel formed it, on 32 lanes: lane l holds the product
+    weighted[r] * c_{r,t} for r = l & (R - 1), rounded to fp32 (the SASS of
+    that version has FMUL, then FADD with the shuffled value, so no product
+    was fused into the first add), then corner_allreduce_sum. The lane
+    l * P + t sum of hash_grads_to_scratch (the weighted gradients stored at
+    their bit-reversed slots, __fmul_rn products summed by slot_tree_sum)
+    has to give the same bits for every plane."""
+    rng = np.random.default_rng(num_planes)
+    corners = 1 << num_planes
+    lanes = np.arange(32)
+    fused_differs = False
+    for _ in range(2000):
+        weighted, prob_plus, prob_minus = chain_rule_inputs(rng, num_planes)
+        for plane in range(num_planes):
+            coef = corner_coefficients(prob_plus, prob_minus, num_planes, plane)
+            products = (weighted * coef).astype(np.float32)
+            values = products[lanes & (corners - 1)]
+            offset = corners // 2
+            while offset > 0:
+                values = (values + values[lanes ^ offset]).astype(np.float32)
+                offset //= 2
+            assert (values.view(np.uint32) == values[0].view(np.uint32)).all()
+            slots = np.empty_like(weighted)
+            for r in range(corners):
+                slots[corner_tree_slot(r, num_planes)] = weighted[r]
+
+            def slot_product(slot):
+                r = corner_tree_slot(slot, num_planes)
+                return np.float32(slots[slot] * coef[r])
+
+            tree = slot_tree_sum(slot_product, corners)
+            assert np.float32(tree).view(np.uint32) == values[0].view(np.uint32)
+            if corners >= 4:
+                # Sensitivity: an fma in the first butterfly level (exact
+                # product plus the partner's rounded product, emulated in
+                # fp64) would change the bits for some inputs, so matching
+                # the unfused SASS is what makes the two equal.
+                exact = weighted.astype(np.float64) * coef.astype(np.float64)
+                partner = (lanes ^ (corners // 2)) & (corners - 1)
+                first = (exact[lanes & (corners - 1)] + products[partner]).astype(np.float32)
+                offset = corners // 4
+                while offset > 0:
+                    first = (first + first[lanes ^ offset]).astype(np.float32)
+                    offset //= 2
+                fused_differs |= first[0].view(np.uint32) != values[0].view(np.uint32)
+    if corners >= 4:
+        assert fused_differs
+
+
+@pytest.mark.parametrize("num_planes", PLANE_COUNTS)
+def test_slot_tree_sum_pairing(num_planes):
+    # Symbolic: the halving tree over bit-reversed slots joins exactly the
+    # corners the butterfly joins, level by level.
+    corners = 1 << num_planes
+
+    def slot_tree(count, first):
+        if count == 1:
+            return corner_tree_slot(first, num_planes)
+        return (slot_tree(count // 2, first), slot_tree(count // 2, first + count // 2))
+
+    butterfly = list(range(corners))
+    for offset in [corners >> k for k in range(1, num_planes + 1)]:
+        butterfly = [(butterfly[i], butterfly[i ^ offset]) for i in range(corners)]
+
+    def canon(node):
+        if isinstance(node, int):
+            return node
+        return tuple(sorted((canon(node[0]), canon(node[1])), key=repr))
+
+    assert canon(slot_tree(corners, 0)) == canon(butterfly[0])
+    assert sorted(corner_tree_slot(r, num_planes) for r in range(corners)) == list(range(corners))
+
+
 # ---------------------------------------------------------------------------
 # Layouts
 # ---------------------------------------------------------------------------
 
 
-def token_scratch_floats(num_planes: int, num_tables: int, with_corner_grads: bool) -> list[int]:
-    """Region sizes of TokenScratch in order: probs, hash, grad_z, corner_grads."""
+def token_scratch_fields(num_planes: int, with_corner_grads: bool) -> list[tuple[int, int]]:
+    """(size, floats used) of each field of one table's TokenScratch block, in
+    order: probs, hash, plane_grads, corner_grads."""
     corners = 1 << num_planes
-    sizes = [
-        round_up4(num_tables * corners),
-        round_up4(num_tables * 3 * num_planes),
-        round_up4(num_tables * num_planes),
-    ]
-    if with_corner_grads:
-        sizes.append(round_up4(num_tables * corners))
-    return sizes
+    used = [corners, 3 * num_planes, num_planes] + ([corners] if with_corner_grads else [])
+    return [(round_up4(n), n) for n in used]
 
 
 def totals_smem_regions(head_dim, num_planes, num_tables, with_corner_grads):
-    """(offset, length) in floats of each TotalsSmem region, then each warp's scratch."""
+    """(offset, length) in floats of each TotalsSmem region, then of each field
+    of each warp's per-table scratch blocks (length = floats used), and the
+    launcher's total in floats."""
     corners = 1 << num_planes
     buckets = (0, num_tables * corners * head_dim)
     mass = (buckets[1], num_tables * corners)
     planes = (mass[0] + round_up4(mass[1]), num_tables * num_planes * head_dim)
     scratch_begin = planes[0] + planes[1]
-    stride = sum(token_scratch_floats(num_planes, num_tables, with_corner_grads))
+    fields = token_scratch_fields(num_planes, with_corner_grads)
+    table_floats = sum(size for size, _ in fields)
+    stride = num_tables * table_floats
     regions = [buckets, mass, planes]
     for warp in range(WARPS):
-        offset = scratch_begin + warp * stride
-        for size in token_scratch_floats(num_planes, num_tables, with_corner_grads):
-            regions.append((offset, size))
-            offset += size
-    return regions
+        for table in range(num_tables):
+            offset = scratch_begin + warp * stride + table * table_floats
+            for size, used in fields:
+                regions.append((offset, used))
+                offset += size
+    # TotalsSmem::total_floats(num_tables, TokenScratch::stride(num_tables))
+    launcher_floats = scratch_begin + WARPS * stride
+    return regions, launcher_floats
 
 
 @pytest.mark.parametrize("with_corner_grads", [True, False])
@@ -177,13 +293,18 @@ def totals_smem_regions(head_dim, num_planes, num_tables, with_corner_grads):
 @pytest.mark.parametrize("num_planes", PLANE_COUNTS)
 @pytest.mark.parametrize("num_tables", [1, 2, 3, 4])
 def test_per_token_kernel_smem_layout(head_dim, num_planes, num_tables, with_corner_grads):
-    regions = totals_smem_regions(head_dim, num_planes, num_tables, with_corner_grads)
+    regions, launcher_floats = totals_smem_regions(head_dim, num_planes, num_tables,
+                                                   with_corner_grads)
+    # Regions in address order, so this also keeps the per-table blocks and
+    # the warps' scratch apart.
     for (offset, length), (next_offset, _) in zip(regions[:-1], regions[1:], strict=True):
         assert offset + length <= next_offset
     for offset, _ in regions:
         assert offset % 4 == 0
+    fields = token_scratch_fields(num_planes, with_corner_grads)
+    assert regions[-1][0] + fields[-1][0] == launcher_floats
     static_bytes = 4 * WARPS  # warp_beta_s
-    total_bytes = 4 * (regions[-1][0] + regions[-1][1]) + static_bytes
+    total_bytes = 4 * launcher_floats + static_bytes
     assert total_bytes <= SM89_MAX_DYNAMIC_SMEM_BYTES
 
 
@@ -238,7 +359,7 @@ def soft_hash_fp32(x: torch.Tensor, W: torch.Tensor, beta: float):
 
 
 def hash_grad_fp32(weighted, u, prob_plus, prob_minus, W, beta: float):
-    """hash_grad_to_scratch and projection_grads_to_row in fp32.
+    """hash_grads_to_scratch and projection_grads_to_row in fp32.
 
     Args:
         weighted: [BH, N, L, R], phi * dphi. u, prob_plus, prob_minus: [BH, N, L, P].
@@ -258,6 +379,80 @@ def hash_grad_fp32(weighted, u, prob_plus, prob_minus, W, beta: float):
         for t in range(num_planes):
             dx = dx + grad_z[..., table, t, None] * W[table, t]
     return dx, (u * h).flatten(-2)
+
+
+def hash_lanes_fp32(x: torch.Tensor, W: torch.Tensor, beta: float, tables_per_call: int):
+    """hash_to_scratch on one token, lane by lane. x [D] -> phi [L, R], hash [L, 3, P].
+
+    Each call of hash_planes_to_scratch covers `tables_per_call` tables: lane
+    table * P + t keeps the butterfly sum of plane t, then every lane runs one
+    tanh and one sigmoid pair, lanes below tables * P write the hash scratch,
+    and after the __syncwarp every lane builds phi from the scratch in plane
+    order. Unwritten scratch stays NaN so that a stray read shows up.
+    """
+    num_tables, num_planes, head_dim = W.shape
+    corners = 1 << num_planes
+    vec = head_dim // 32
+    hash_s = torch.full((num_tables, 3, num_planes), float("nan"))
+    probs_s = torch.full((num_tables, corners), float("nan"))
+    for first in range(0, num_tables, tables_per_call):
+        tables = min(tables_per_call, num_tables - first)
+        plane_sum = torch.zeros(32)
+        for table in range(tables):
+            for t in range(num_planes):
+                lane_parts = (x * W[first + table, t]).reshape(32, vec)
+                partial = lane_parts[:, 0]
+                for j in range(1, vec):
+                    partial = partial + lane_parts[:, j]
+                lane = table * num_planes + t
+                plane_sum[lane] = butterfly_sum(partial)
+        projection = torch.tanh(plane_sum)
+        prob_plus, prob_minus = sigmoid_pair_fp32(2.0 * beta * projection)
+        for lane in range(tables * num_planes):
+            table, t = divmod(lane, num_planes)
+            hash_s[first + table, :, t] = torch.stack(
+                [projection[lane], prob_plus[lane], prob_minus[lane]]
+            )
+        for table in range(first, first + tables):
+            for lane in range(32):
+                corner = lane & (corners - 1)
+                phi = torch.tensor(1.0)
+                for t in range(num_planes):
+                    plus = (corner >> (num_planes - 1 - t)) & 1
+                    phi = phi * hash_s[table, 1 if plus else 2, t]
+                if lane < corners:
+                    probs_s[table, lane] = phi
+    return probs_s, hash_s
+
+
+@pytest.mark.parametrize("num_tables", [1, 2, 3, 4])
+@pytest.mark.parametrize("num_planes", PLANE_COUNTS)
+def test_plane_lanes_are_distinct(num_planes, num_tables):
+    lanes = {table * num_planes + t for table in range(num_tables) for t in range(num_planes)}
+    assert len(lanes) == num_tables * num_planes
+    assert max(lanes) < 32
+    for lane in lanes:
+        table, t = divmod(lane, num_planes)
+        assert table < num_tables and t < num_planes
+
+
+@pytest.mark.parametrize("all_tables", [True, False])
+@pytest.mark.parametrize("num_tables", [1, 2, 3, 4])
+@pytest.mark.parametrize("num_planes", PLANE_COUNTS)
+@pytest.mark.parametrize("head_dim", HEAD_DIMS)
+def test_lane_parallel_hash_matches_per_plane(head_dim, num_planes, num_tables, all_tables):
+    generator = torch.Generator().manual_seed(head_dim * 100 + num_planes * 10 + num_tables)
+    W = torch.randn(num_tables, num_planes, head_dim, generator=generator) / head_dim**0.5
+    # Rows from small to saturating projections.
+    x = torch.randn(4, head_dim, generator=generator) * torch.tensor([0.1, 1.0, 3.0, 30.0])[:, None]
+    for beta in (0.125, 1.0, 4.0):
+        phi, u, prob_plus, prob_minus = soft_hash_fp32(x[None], W, beta)
+        for token in range(x.shape[0]):
+            probs_s, hash_s = hash_lanes_fp32(x[token], W, beta, num_tables if all_tables else 1)
+            assert torch.equal(hash_s[:, 0], u[0, token])
+            assert torch.equal(hash_s[:, 1], prob_plus[0, token])
+            assert torch.equal(hash_s[:, 2], prob_minus[0, token])
+            assert torch.equal(probs_s, phi[0, token])
 
 
 def reduce_beta_partials(beta_terms: torch.Tensor) -> torch.Tensor:
