@@ -34,7 +34,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a C
 HEAD_DIMS = [64, 128]
 PLANE_COUNTS = [1, 2, 4, 5]
 TABLE_COUNTS = [1, 2, 4]
-SEQ_LENS = [1, 16, 17, 127, 128, 129, 2047, 2048, 2049, 10000]
+SEQ_LENS = [1, 15, 16, 17, 31, 127, 128, 129, 2047, 2048, 2049, 10000]
 BATCH_HEADS = [(1, 1), (2, 2)]  # B * H = 1 and 4, exercising both grid axes
 BETA = 1.0
 VARIANTS = ["fp32", "tc"]
@@ -119,7 +119,7 @@ def test_forward_multi_level_tree_reduce(race, tensor_cores, seq_len, head_dim, 
 
 
 @pytest.mark.parametrize("beta_value", [BETA, 4.0])
-@pytest.mark.parametrize("seq_len", [127, 2049, 10000])
+@pytest.mark.parametrize("seq_len", [1, 15, 17, 31, 127, 2047, 2049, 10000])
 @pytest.mark.parametrize("num_tables", [2, 4])
 @pytest.mark.parametrize("num_planes", PLANE_COUNTS)
 @pytest.mark.parametrize("head_dim", HEAD_DIMS)

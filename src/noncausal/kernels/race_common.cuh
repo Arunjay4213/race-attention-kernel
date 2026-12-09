@@ -9,6 +9,10 @@
 //     itertools.product([-1, +1], repeat=P) in the reference.
 //   - All arithmetic is fp32 with accurate tanhf / expf (no fast-math).
 //   - The warp helpers use full-mask shuffles, so all 32 lanes call them.
+//   - A token is hashed in two steps. Each projection is a warp-wide dot
+//     product that every lane receives (plane_projection). Then one lane per
+//     plane evaluates tanh and the sigmoid pair, and the pairs are shuffled to
+//     the corner lanes (corner_probability_from_lanes).
 #pragma once
 
 #include <cuda_bf16.h>
@@ -24,7 +28,7 @@ constexpr unsigned kFullWarpMask = 0xffffffffu;
 
 // Butterfly all-reduce. Every lane ends with a bitwise identical sum because
 // at each level both partners add the same two operands (fp add commutes),
-// which keeps per-lane downstream values (tanh, sigmoid) consistent.
+// so any lane can evaluate the downstream tanh and sigmoid for the warp.
 __device__ __forceinline__ float warp_allreduce_sum(float value) {
 #pragma unroll
     for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
@@ -135,27 +139,35 @@ __device__ __forceinline__ float bernoulli_product(const float (&prob_plus)[P],
     return product;
 }
 
-// Corner probability phi(x)[lane] for one hash table, computed by a full warp.
-//
-// `row` is this lane's slice of the token (D / 32 values) and `planes` points
-// at the table's P x D planes in shared memory. Each projection is a warp-wide
-// dot product; after the all-reduce every lane holds the same u_t, and lane r
-// evaluates corner r. Lanes r >= R return a value the caller must discard.
-template <int D, int P>
-__device__ __forceinline__ float corner_probability(const float (&row)[D / kWarpSize],
-                                                    const float* planes, float beta, int lane) {
+// Dot product of a token row with one plane, computed by a full warp. `row` is
+// this lane's slice of the token (D / 32 values) and `plane` points at the
+// plane's D values in shared memory. Every lane returns the same bits.
+template <int D>
+__device__ __forceinline__ float plane_projection(const float (&row)[D / kWarpSize],
+                                                  const float* plane, int lane) {
     constexpr int kVec = D / kWarpSize;
+    float plane_slice[kVec];
+    load_f32_vec<kVec>(plane + lane * kVec, plane_slice);
+    float partial = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kVec; ++j) partial = fmaf(row[j], plane_slice[j], partial);
+    return warp_allreduce_sum(partial);
+}
+
+// Corner probability phi(x)[lane] for one hash table. Lane first_lane + t holds
+// the sigmoid pair of plane t, so tanhf and sigmoid_pair run once per plane
+// instead of in all 32 lanes on the same projection. Lane r collects the P
+// pairs and evaluates corner r. Lanes r >= R return a value the caller must
+// discard.
+template <int P>
+__device__ __forceinline__ float corner_probability_from_lanes(float plus, float minus,
+                                                               int first_lane, int lane) {
     float prob_plus[P];
     float prob_minus[P];
 #pragma unroll
     for (int t = 0; t < P; ++t) {
-        float plane_slice[kVec];
-        load_f32_vec<kVec>(planes + t * D + lane * kVec, plane_slice);
-        float partial = 0.0f;
-#pragma unroll
-        for (int j = 0; j < kVec; ++j) partial = fmaf(row[j], plane_slice[j], partial);
-        const float projection = tanhf(warp_allreduce_sum(partial));
-        sigmoid_pair(2.0f * beta * projection, prob_plus[t], prob_minus[t]);
+        prob_plus[t] = __shfl_sync(kFullWarpMask, plus, first_lane + t);
+        prob_minus[t] = __shfl_sync(kFullWarpMask, minus, first_lane + t);
     }
     return bernoulli_product<P>(prob_plus, prob_minus, lane & ((1 << P) - 1));
 }

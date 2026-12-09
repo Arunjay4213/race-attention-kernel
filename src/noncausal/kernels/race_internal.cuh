@@ -40,6 +40,8 @@ constexpr int kMaxGridY = 65535;
 constexpr size_t kDefaultDynamicSmemBytes = 48 * 1024;
 
 static_assert(kStageTokens % kWarps == 0, "stage must split evenly across warps");
+static_assert(kStageTokensPerWarp * kMaxPlanes <= kWarpSize,
+              "stage_tokens hashes every (token, plane) of a warp in its own lane");
 
 template <int D, int P>
 struct Dims {
@@ -113,6 +115,10 @@ cudaError_t dispatch_shape(const ForwardShape& shape, Fn&& fn) {
 // never multiplies uninitialized shared memory, which could hold NaN).
 // With kWeighted, token j's staged value row is v_j * weights[j].x and its
 // contribution to the mass is phi * weights[j].y.
+//
+// Lane i * P + t keeps the projection of the warp's token i on plane t, so one
+// tanhf and one sigmoid pair per lane hash all the warp's tokens of the stage.
+// Empty slots have zero keys and so a projection of 0, which stays finite.
 template <int D, int P, bool kWeighted>
 __device__ __forceinline__ void stage_tokens(const bf16* __restrict__ key_rows,
                                              const bf16* __restrict__ value_rows,
@@ -154,11 +160,25 @@ __device__ __forceinline__ void stage_tokens(const bf16* __restrict__ key_rows,
         store_f32_vec<kVec>(&values_s[warp + i * kWarps][lane * kVec], values[i]);
     }
 
+    float projection = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kStageTokensPerWarp; ++i) {
+#pragma unroll
+        for (int t = 0; t < P; ++t) {
+            const float u = plane_projection<D>(keys[i], planes_s + t * D, lane);
+            if (lane == i * P + t) projection = u;
+        }
+    }
+    float prob_plus;
+    float prob_minus;
+    sigmoid_pair(2.0f * beta * tanhf(projection), prob_plus, prob_minus);
+
 #pragma unroll
     for (int i = 0; i < kStageTokensPerWarp; ++i) {
         const int slot = warp + i * kWarps;
         const bool valid = stage_begin + slot < tile_end;  // warp-uniform
-        const float phi_all = corner_probability<D, P>(keys[i], planes_s, beta, lane);
+        const float phi_all =
+            corner_probability_from_lanes<P>(prob_plus, prob_minus, i * P, lane);
         const float phi = valid ? phi_all : 0.0f;
         if (lane < kCorners) {
             probs_s[slot][lane] = phi;

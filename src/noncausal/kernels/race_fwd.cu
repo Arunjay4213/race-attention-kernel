@@ -36,7 +36,9 @@
 //   - beta is read from device memory, so a trainable beta on the GPU never
 //     needs a host sync (.item()) per call.
 //   - Lane r computes phi[r] directly as a P-term product (lanes in parallel)
-//     instead of one thread building all R values with a product tree.
+//     instead of one thread building all R values with a product tree. Lane j
+//     evaluates tanh and the sigmoid pair of plane j once per token, and the
+//     pairs are shuffled to the corner lanes.
 #include "race_fwd.h"
 
 #include <algorithm>
@@ -68,6 +70,9 @@ constexpr int kMaxReduceBlocks = 1 << 15;
 // Token indices are int; tile_begin + tile size must not overflow.
 constexpr int kMaxSeqLen =
     std::numeric_limits<int>::max() - std::max(kBuildTileTokens, kQueryTileTokens);
+
+static_assert(kMaxTables * kMaxPlanes <= kWarpSize,
+              "query_kernel hashes every (table, plane) of a token in its own lane");
 
 // ---------------------------------------------------------------------------
 // Kernel 2: deterministic tree reduce over tiles
@@ -176,10 +181,26 @@ __global__ void __launch_bounds__(kThreads)
         float query[kVec];
         load_bf16_vec<kVec>(queries + row, query);
 
+        // Lane table * P + t keeps u_t of that table, so one tanhf and one
+        // sigmoid pair per lane cover all L * P planes.
+        float projection = 0.0f;
+        for (int table = 0; table < num_tables; ++table) {
+#pragma unroll
+            for (int t = 0; t < P; ++t) {
+                const int plane = table * P + t;
+                const float u = plane_projection<D>(query, planes_s + plane * D, lane);
+                if (lane == plane) projection = u;
+            }
+        }
+        float prob_plus;
+        float prob_minus;
+        sigmoid_pair(2.0f * beta * tanhf(projection), prob_plus, prob_minus);
+
         // Lane r computes phi_l[r] for every table and its share of Den.
         float den_partial = 0.0f;
         for (int table = 0; table < num_tables; ++table) {
-            const float phi = corner_probability<D, P>(query, planes_s + table * P * D, beta, lane);
+            const float phi =
+                corner_probability_from_lanes<P>(prob_plus, prob_minus, table * P, lane);
             if (lane < kCorners) {
                 probs_s[table * kCorners + lane] = phi;
                 den_partial = fmaf(phi, mass_s[table * kCorners + lane], den_partial);
