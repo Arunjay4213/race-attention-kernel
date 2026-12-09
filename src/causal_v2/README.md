@@ -121,7 +121,11 @@ python -m pytest -q tests/test_forward_cuda.py                         # GPU
 RACE_CAUSAL_HUGE=1 python -m pytest -q tests/test_forward_cuda.py -k 2_to_the_31   # 2^31 elements, ~25 GB
 python bench/bench_causal.py                                           # v2a, T = 2^14 .. 2^21, B·H = 8
 python bench/bench_causal.py --variant v2b                             # v2b, same table
+python bench/bench_causal.py --tile-tokens 0,64,128,256                # also force these tile lengths
 ```
+
+`--tile-tokens` times each listed tile length (0 is the automatic choice) that is a multiple of C and not longer than T rounded up to C.
+The lengths are timed in turns, one run each, so clock drift affects them alike; `*` in the T_blk column marks the automatic choice.
 
 Run each test directory on its own: `src/noncausal` also has a `reference.py` and a `tests/test_reference.py`.
 
