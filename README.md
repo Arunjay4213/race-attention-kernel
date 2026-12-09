@@ -135,6 +135,10 @@ Compared with the baseline table above, on the A100-40GB where the reference run
 
 So the 2M-token forward runs in 8 GiB, 16x past the reference's wall, at 160x the throughput of the memory-light PyTorch version and about 680x the prototype.
 
+The A100 and H100 numbers in this section were measured before the December 2026 optimization pass and have not been re-measured since.
+That pass was measured on an L4 only; see [`benchmarks/l4_optimized.md`](benchmarks/l4_optimized.md).
+The 14.7 ms H100 causal figure and the 165× speedup in [`benchmarks/h100_run.md`](benchmarks/h100_run.md) are therefore old measurements, not results of this pass.
+
 For bandwidth, the non-causal tensor-core forward reaches 80% of the A100's HBM peak at P = 2, L = 2 and 52% at P = 4, L = 4, up from 38% and 9% on fp32 cores.
 The causal tensor-core kernel reaches 38% of peak counting the bytes it actually moves, up from 9%.
 On an L40S, which has 56% of the A100's bandwidth for a similar compute rate, the same kernels run at 77-84% of peak at every configuration and the 2M-token causal forward takes 18.6 ms, so what holds the A100 back is the kernel's remaining CUDA-core phases and barriers.

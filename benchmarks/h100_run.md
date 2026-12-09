@@ -51,6 +51,7 @@ The 227 KB shared-memory limit runs every configuration, including the causal d 
 
 The chunked PyTorch baseline (fp32) at T = 2²¹ takes 2431.6 ms and 36.1 GiB at d = 64 and 3286.8 ms and 72.1 GiB at d = 128 (the H100's 80 GB lets the d = 128 baseline run, which was out of memory on the A100).
 So v2b is 165× the baseline at d = 64 and 113× at d = 128.
+These H100 numbers predate the December 2026 optimization pass ([`l4_optimized.md`](l4_optimized.md)) and were not re-measured after it.
 
 ## Causal v1 prototype (d = 64, P = 4, L = 4, B·H = 8)
 
