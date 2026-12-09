@@ -235,6 +235,17 @@ def test_debug_prefix_states_match_emulation(race, variant, head_dim, num_planes
     assert torch.equal(out, race.forward(q, k, v, W, torch.tensor(beta), tile_tokens=used_tile, tensor_cores=tc))
 
 
+@pytest.mark.parametrize("num_tiles", [1, 7, 8, 9, 31, 32, 33, 65])
+@pytest.mark.parametrize("head_dim, num_planes, num_tables", [(64, 4, 4), (128, 5, 2)])
+def test_scan_tile_counts_around_the_unroll(race, variant, head_dim, num_planes, num_tables, num_tiles):
+    # K2 loads kScanUnroll = 32 tiles per group: these counts give one partial
+    # group, exactly one and two full groups, and a partial group after full ones.
+    chunk = race.sub_chunk_tokens(head_dim, num_planes, tensor_cores(variant))
+    seq_len = num_tiles * chunk - 3
+    assert -(-seq_len // chunk) == num_tiles
+    test_debug_prefix_states_match_emulation(race, variant, head_dim, num_planes, num_tables, seq_len, chunk)
+
+
 def test_other_streams_cannot_leak_into_a_stream(race, variant):
     # NaN in every other stream must not reach stream 0 (cross-stream indexing
     # and reads past T would show up as NaN).
