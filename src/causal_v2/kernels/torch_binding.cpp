@@ -17,7 +17,9 @@
 //
 // q, k, v: [B, H, T, d] bf16 CUDA, contiguous, 16-byte aligned, identical
 // shapes. W: [L, P, d] fp32 on the same device. beta: one-element floating
-// tensor on any device (a CUDA fp32 beta is read by the kernels in place).
+// tensor on any device (a CUDA fp32 beta is read by the kernels in place; a
+// CPU beta is read on the host and filled into a device scalar; neither syncs
+// the stream).
 // tile_tokens: 0 picks the tile length automatically; a positive value (a
 // multiple of sub_chunk_tokens) forces it, which the tests use.
 // o: [B, H, T, d] bf16. prefix_A: [B, H, tiles, L, R] and prefix_B:
@@ -121,6 +123,16 @@ int resolve_tile_tokens(const race::causal::CausalShape& shape, int64_t requeste
     return static_cast<int>(requested);
 }
 
+// beta as fp32 on q's device; the kernels read one float from it. A CPU beta
+// is not moved with beta.to(q.device()): that copy synchronizes the stream,
+// waiting for every kernel queued before it.
+at::Tensor beta_on_device(const at::Tensor& beta, const at::Tensor& q) {
+    if (beta.is_cpu()) {
+        return at::full({}, beta.to(at::kFloat).item<float>(), q.options().dtype(at::kFloat));
+    }
+    return beta.to(q.device(), at::kFloat).contiguous();
+}
+
 const __nv_bfloat16* bf16_ptr(const at::Tensor& t) {
     return reinterpret_cast<const __nv_bfloat16*>(t.data_ptr<at::BFloat16>());
 }
@@ -148,7 +160,7 @@ ForwardResult run_forward(const at::Tensor& q, const at::Tensor& k, const at::Te
     check_fits_device(shape, variant);
     result.tile_tokens = resolve_tile_tokens(shape, requested_tile_tokens, variant);
 
-    const at::Tensor beta_device = beta.to(q.device(), at::kFloat).contiguous();
+    const at::Tensor beta_device = beta_on_device(beta, q);
     const auto float_options = q.options().dtype(at::kFloat);
     result.workspace = at::empty(
         {static_cast<int64_t>(race::causal::workspace_floats(shape, result.tile_tokens))},

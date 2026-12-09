@@ -140,6 +140,7 @@ The kernels in `src/noncausal/kernels/` follow this design with these difference
   The whole reduction is still one binary tree over tiles, but it takes ⌈log₈(tiles)⌉ launches instead of ⌈log₂(tiles)⌉.
   The order depends only on N, so results are still bitwise reproducible.
 - β is read from device memory (a one-element tensor), so a trainable β on the GPU never needs a host sync (`.item()`) per call.
+  The binding reads a CPU β on the host and fills a new device scalar with it, and `ops.race_attention` makes a float β on the GPU directly, so neither form syncs the stream either.
 - Lane r computes φ[r] directly as a P-term product (lanes in parallel) instead of one thread building all R values with a product tree.
   The projections are warp-wide dot products that every lane receives; lane j then evaluates tanh and the sigmoid pair of plane j once per token, and the pairs are shuffled to the corner lanes.
   The query kernel gives lane l·P + t to plane t of table l (at most 20 lanes), and the bucket build gives lane i·P + t to plane t of the warp's i-th staged token (at most 10 lanes).
@@ -160,5 +161,5 @@ The kernels in `src/noncausal/kernels/` follow this design with these difference
   W enters the projection as bf16 hi + lo (two MMAs), Φ is rounded to bf16 for the build and query fragments, and the reduced B enters the query as hi + lo.
   A and Den are summed on CUDA cores from the same rounded Φ, so the rounding perturbs convex weights instead of scaling O; `tests/numerics.py` derives the resulting bound.
   On the A10G it runs P = 4, L = 4 at 76% of HBM peak (N = 2²⁰, 4.4× the fp32-core path), and ncu shows both of its kernels memory-bound (82% to 86% DRAM throughput), as section 1 predicts.
-  The fp32-core path stays the default and the backward is unchanged.
+  The fp32-core path stays the default (`ops.race_attention(..., tensor_cores=True)` opts in) and the backward is unchanged.
 - The per-token hash dot products use a `__shfl_xor_sync` butterfly, which leaves the sum in every lane, rather than the `__shfl_down_sync` tree named in section 3; the butterfly gives all lanes the same bitwise value, which the tensor-core and backward paths rely on.
