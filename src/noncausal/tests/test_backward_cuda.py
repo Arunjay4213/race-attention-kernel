@@ -113,6 +113,10 @@ def check_backward_on_tc_totals(race, batch, heads, seq_len, head_dim, num_plane
     out, bucket_totals = race.forward_train(q, k, v, W, beta_tensor, tensor_cores=True)
     assert torch.equal(out, race.forward(q, k, v, W, beta_tensor, tensor_cores=True))
     grads = race.backward(grad_o, q, k, v, W, beta_tensor, bucket_totals)
+    assert_grads_on_tc_totals_close(grads, grad_o, q, k, v, W, beta, bucket_totals)
+
+
+def assert_grads_on_tc_totals_close(grads, grad_o, q, k, v, W, beta, bucket_totals):
     names = ("dq", "dk", "dv")
 
     # The backward reads the tensor-core totals like any others: against the
@@ -278,3 +282,38 @@ def test_trainable_w_is_rejected(ops):
     (q, k, v, beta), W = leaf_inputs(17)
     with pytest.raises(ValueError, match="no gradient"):
         ops.race_attention(q, k, v, W.requires_grad_(), beta)
+
+
+@pytest.mark.parametrize(
+    "seq_len, head_dim, num_planes, num_tables", [(500, 64, 3, 2), (3001, 128, 4, 4)]
+)
+def test_autograd_tensor_cores(race, ops, seq_len, head_dim, num_planes, num_tables):
+    (q, k, v, beta), W = leaf_inputs(18, seq_len, head_dim, num_planes, num_tables)
+    out = ops.race_attention(q, k, v, W, beta, tensor_cores=True)
+    grad_o = make_bf16_grad_output(19, out)
+    out.backward(grad_o)
+    q0, k0, v0, beta0 = (t.detach() for t in (q, k, v, beta))
+    expected_out, bucket_totals = race.forward_train(q0, k0, v0, W, beta0, tensor_cores=True)
+    assert torch.equal(out, expected_out)
+    grads = race.backward(grad_o, q0, k0, v0, W, beta0, bucket_totals)
+    for leaf, grad in zip((q, k, v, beta), grads, strict=True):
+        assert torch.equal(leaf.grad, grad.reshape(leaf.shape))
+    assert_grads_on_tc_totals_close(grads, grad_o, q0, k0, v0, W, beta0.item(), bucket_totals)
+
+
+def test_tensor_cores_flag_selects_the_forward(race, ops):
+    (q, k, v, beta), W = leaf_inputs(20)
+    grad_o = make_bf16_grad_output(21, q)
+    results = []
+    for kwargs in ({}, {"tensor_cores": False}, {"tensor_cores": True}):
+        leaves = [t.detach().clone().requires_grad_() for t in (q, k, v, beta)]
+        out = ops.race_attention(*leaves[:3], W, leaves[3], **kwargs)
+        out.backward(grad_o)
+        results.append((out.detach(), [leaf.grad for leaf in leaves]))
+    (default_out, default_grads), (fp32_out, fp32_grads), (tc_out, _) = results
+    assert torch.equal(fp32_out, default_out)
+    for grad, expected in zip(fp32_grads, default_grads, strict=True):
+        assert torch.equal(grad, expected)
+    q0, k0, v0, beta0 = (t.detach() for t in (q, k, v, beta))
+    assert torch.equal(default_out, race.forward(q0, k0, v0, W, beta0))
+    assert torch.equal(tc_out, race.forward(q0, k0, v0, W, beta0, tensor_cores=True))

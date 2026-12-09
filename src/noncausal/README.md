@@ -6,7 +6,7 @@ Status: validated on an NVIDIA A10G (sm_86, 99 KB opt-in shared memory) with tor
 All 2170 tests in `tests/` pass there (CPU and GPU, forward in both variants and backward), and compute-sanitizer memcheck, racecheck, synccheck and initcheck report no errors on `infra/sanitize_cases.py noncausal`.
 The kernels compile with nvcc 12.8 for sm_80, sm_86, sm_89 and sm_90 with no spills; the fp32-core kernels use at most 64 registers per thread, the tensor-core kernels up to 202 (table below).
 Measurements of the fp32-core path and the one bug found on the GPU are in `benchmarks/a10g_first_run.md`; the tensor-core path is measured in the last section of this file.
-The fp32-core path stays the default; `ops.race_attention` uses it.
+The fp32-core path stays the default; `ops.race_attention` uses it unless called with `tensor_cores=True`.
 
 ## Math
 
@@ -27,7 +27,7 @@ If Den underflows to exactly 0 (only possible for very large β), the output row
 |---|---|
 | `reference.py` | PyTorch reference: `race_forward_reference`, `corner_probs_softmax`, `corner_probs_bernoulli`, `bucket_sums`, and the decomposed backward `race_backward_reference` |
 | `BACKWARD_DERIVATION.md` | the backward's vector-Jacobian product, derived step by step, and what is saved |
-| `ops.py` | `race_attention(q, k, v, W, beta)` and `RaceAttentionFunction`, the autograd wrapper |
+| `ops.py` | `race_attention(q, k, v, W, beta, tensor_cores=False)` and `RaceAttentionFunction`, the autograd wrapper |
 | `kernels/race_fwd.h` | plain C++ forward launcher API (no torch), tensor and workspace layouts |
 | `kernels/race_fwd.cu` | the forward's query and tree-reduce kernels and the forward launchers |
 | `kernels/race_fwd_tc.h` | launcher API of the tensor-core forward (same shapes and workspace as `race_fwd.h`) |
@@ -47,7 +47,7 @@ If Den underflows to exactly 0 (only possible for very large β), the output row
 | `tests/test_host_cuda.py` | GPU tests of how β reaches the kernels: every form gives the same bits, and a float or CPU β does not synchronize |
 | `tests/numerics.py` | input generation and the derived tolerances |
 | `bench/bench_forward.py` | forward timing against the HBM roofline, `--variant fp32`, `tc` or `both` |
-| `bench/bench_backward.py` | backward and forward + backward timing against the HBM roofline |
+| `bench/bench_backward.py` | backward and forward + backward timing against the HBM roofline, the latter with either forward |
 | `bench/bench_host.py` | wall-clock host time per `ops.race_attention` call for a float, CPU and CUDA β, no synchronization between calls |
 
 Inputs: q, k, v are [B, H, N, d] bf16 contiguous CUDA tensors with identical shapes, W is [L, P, d] fp32, β is a one-element tensor (CPU or CUDA).
@@ -93,6 +93,7 @@ Size example: N = 2²⁰, B·H = 4, L = 4, P = 4, d = 128 gives 512 · 4 · 4 ·
 `ops.race_attention(q, k, v, W, beta)` is differentiable in q, k, v and β (W is fixed; passing a W that requires grad raises).
 β may be a float, which becomes an fp32 scalar on q's device (a fill kernel, no synchronization), or a one-element tensor on any device.
 The one synchronizing step is copying dβ back to a CPU β that requires grad.
+`tensor_cores=True` (off by default) runs the tensor-core forward and saves its bucket totals; the backward is the same fp32-core one, and q, k and v must be 16-byte aligned.
 The derivation is in `BACKWARD_DERIVATION.md`.
 
 Saved for backward: q, k, v, W, β and the reduced A, B as `bucket_totals` [B, H, L, R·(d+1)] fp32, L·R·(d+1) floats per head (33 KB at P = 4, L = 4, d = 128).
@@ -124,7 +125,7 @@ python -m pytest -q tests/test_backward_reference.py tests/test_backward_emulati
 python -m pytest -q tests/test_forward_cuda.py    # GPU
 python -m pytest -q tests/test_backward_cuda.py   # GPU
 python bench/bench_forward.py                     # N = 2^14 .. 2^20, d = 128, B·H = 4, both variants
-python bench/bench_backward.py                    # same grid, backward and forward + backward
+python bench/bench_backward.py                    # same grid, backward and forward + backward (fp32 and tc forward)
 python bench/bench_host.py                        # N = 2^10 .. 2^14, host time per call by kind of β
 ```
 
