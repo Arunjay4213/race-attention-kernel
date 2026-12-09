@@ -93,12 +93,8 @@ constexpr int kGridSide = 16;
 static_assert(kGridSide * kGridSide == kThreads, "K3 assumes a 16 x 16 thread grid");
 
 // K2 loads this many tiles ahead of the running sum so several independent
-// loads are in flight per thread (plan section 5, Little's law). K2 has only
-// tile_floats / 256 CTAs, too few to hide DRAM latency with occupancy: at 8,
-// H100 ncu showed 256 tiles taking 32 dependent load rounds at 15% DRAM
-// bandwidth. 32 cuts that to 8 rounds. It takes 128 registers, so an SM
-// holds 2 scan CTAs, and has no spills.
-constexpr int kScanUnroll = 32;
+// loads are in flight per thread (plan section 5, Little's law).
+constexpr int kScanUnroll = 8;
 
 // ---------------------------------------------------------------------------
 // Output-pass shared-memory layout
@@ -335,8 +331,7 @@ __global__ void __launch_bounds__(kThreads)
 // 0..t-1, and final_state[e] the sum of all tiles. Consecutive threads touch
 // consecutive floats of a tile, so every load and store is coalesced. The
 // loads of kScanUnroll tiles do not depend on the running sum, so they are
-// issued together before the sequential adds; the adds stay in tile order, so
-// the unroll factor does not change any result bit.
+// issued together before the sequential adds.
 __global__ void __launch_bounds__(kThreads)
     tile_scan_kernel(float* __restrict__ workspace, float* __restrict__ final_state,
                      int64_t tile_floats, int num_tiles) {
