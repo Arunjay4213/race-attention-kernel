@@ -187,14 +187,19 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> backward(
     at::Tensor grad_q = at::empty_like(q);
     at::Tensor grad_k = at::empty_like(k);
     at::Tensor grad_v = at::empty_like(v);
-    at::Tensor grad_beta = at::zeros({}, q.options().dtype(at::kFloat));
-    if (shape.seq_len == 0 || shape.batch_heads == 0) return {grad_q, grad_k, grad_v, grad_beta};
+    const auto float_options = q.options().dtype(at::kFloat);
+    if (shape.seq_len == 0 || shape.batch_heads == 0) {
+        return {grad_q, grad_k, grad_v, at::zeros({}, float_options)};
+    }
+    // race_backward's last launch (the beta reduce) always writes grad_beta,
+    // so it needs no zero fill.
+    at::Tensor grad_beta = at::empty({}, float_options);
 
     const at::Tensor beta_device = beta_on_device(beta, q);
     // The caching allocator aligns every block to at least 256 bytes, which
     // covers the 16 bytes race_backward requires.
     at::Tensor workspace = at::empty({static_cast<int64_t>(race::backward_workspace_floats(shape))},
-                                     q.options().dtype(at::kFloat));
+                                     float_options);
     const cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     C10_CUDA_CHECK(race::race_backward(
         bf16_ptr(grad_o), bf16_ptr(q), bf16_ptr(k), bf16_ptr(v), W.data_ptr<float>(),

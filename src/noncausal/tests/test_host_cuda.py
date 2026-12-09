@@ -13,7 +13,12 @@ import contextlib
 import pytest
 import torch
 
-from numerics import make_bf16_grad_output, make_bf16_inputs
+from numerics import (
+    assert_beta_grad_close,
+    make_bf16_grad_output,
+    make_bf16_inputs,
+    reference_backward,
+)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
 
@@ -105,6 +110,23 @@ def test_float_beta_training_step_does_not_sync(ops):
     with sync_is_an_error():
         out = ops.race_attention(q, k, v, W, BETA)
         out.backward(grad_o)
+
+
+def test_beta_grad_is_written_by_the_kernel(race):
+    # The binding allocates d beta without initializing it; the beta reduce
+    # must write it. Freeing NaN-filled blocks first makes a missed write show.
+    q, k, v, W = make_bf16_inputs(39, 1, 3, 3001, 128, 4, 4, device="cuda")
+    grad_o = make_bf16_grad_output(40, q)
+    beta = torch.tensor(BETA, device="cuda")
+    _, bucket_totals = race.forward_train(q, k, v, W, beta)
+    dbetas = []
+    for _ in range(2):
+        poison = [torch.full((128,), float("nan"), device="cuda") for _ in range(64)]
+        del poison
+        dbetas.append(race.backward(grad_o, q, k, v, W, beta, bucket_totals)[3])
+    assert torch.equal(dbetas[0], dbetas[1])
+    ref, scales = reference_backward(grad_o, q, k, v, W, beta.item())
+    assert_beta_grad_close(dbetas[0], ref[3], scales[3], beta.item())
 
 
 def test_float_beta_is_not_shared_between_calls(ops):
