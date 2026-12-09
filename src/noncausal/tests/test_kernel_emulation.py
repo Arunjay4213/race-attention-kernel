@@ -44,6 +44,10 @@ MAX_TABLES = 4
 BUILD_TILE_TOKENS = 2048
 REDUCE_FAN_IN = 8
 SM89_MAX_DYNAMIC_SMEM_BYTES = 99 * 1024  # smallest opt-in limit among sm_80/89/90
+# Query pass launch shapes race_query accepts: power-of-two tiles in
+# [32, 1024], 256 or 512 threads.
+QUERY_TILES = [32, 64, 128, 256, 512, 1024]
+QUERY_WARPS = [8, 16]
 
 HEAD_DIMS = [64, 128]
 PLANE_COUNTS = [1, 2, 3, 4, 5]
@@ -138,7 +142,9 @@ def test_tree_reduce_adds_every_tile_exactly_once():
         assert sorted(workspace[0]) == list(range(num_tiles)), num_tiles
 
 
-def query_smem_regions(head_dim: int, num_planes: int, num_tables: int) -> list[tuple[int, int]]:
+def query_smem_regions(
+    head_dim: int, num_planes: int, num_tables: int, warps: int = WARPS
+) -> list[tuple[int, int]]:
     """(offset, length) in floats of each region, mirroring QuerySmem."""
     corners = 1 << num_planes
 
@@ -148,21 +154,46 @@ def query_smem_regions(head_dim: int, num_planes: int, num_tables: int) -> list[
     buckets = (0, num_tables * corners * head_dim)
     mass = (buckets[1], num_tables * corners)
     planes = (mass[0] + round_up4(mass[1]), num_tables * num_planes * head_dim)
-    probs = (planes[0] + planes[1], WARPS * round_up4(num_tables * corners))
+    probs = (planes[0] + planes[1], warps * round_up4(num_tables * corners))
     return [buckets, mass, planes, probs]
 
 
 @pytest.mark.parametrize("head_dim", HEAD_DIMS)
 @pytest.mark.parametrize("num_planes", PLANE_COUNTS)
 @pytest.mark.parametrize("num_tables", [1, 2, 3, 4])
-def test_query_smem_layout(head_dim, num_planes, num_tables):
-    regions = query_smem_regions(head_dim, num_planes, num_tables)
+@pytest.mark.parametrize("warps", QUERY_WARPS)
+def test_query_smem_layout(head_dim, num_planes, num_tables, warps):
+    regions = query_smem_regions(head_dim, num_planes, num_tables, warps)
     for (offset, length), (next_offset, _) in zip(regions[:-1], regions[1:], strict=True):
         assert offset + length <= next_offset
     for offset, _ in regions:
         assert offset % 4 == 0, "float4 accesses need 16-byte aligned regions"
     total_bytes = 4 * (regions[-1][0] + regions[-1][1])
     assert total_bytes <= SM89_MAX_DYNAMIC_SMEM_BYTES
+
+
+def query_token_owners(seq_len: int, tile_tokens: int, warps: int) -> list[list[tuple]]:
+    """(CTA, warp, step) that handles each token, mirroring query_kernel's loops."""
+    owners: list[list[tuple]] = [[] for _ in range(seq_len)]
+    for cta in range(-(-seq_len // tile_tokens)):
+        tile_begin = cta * tile_tokens
+        tile_end = min(seq_len, tile_begin + tile_tokens)
+        for warp in range(warps):
+            for step, token in enumerate(range(tile_begin + warp, tile_end, warps)):
+                owners[token].append((cta, warp, step))
+    return owners
+
+
+@pytest.mark.parametrize("tile_tokens", QUERY_TILES)
+@pytest.mark.parametrize("warps", QUERY_WARPS)
+@pytest.mark.parametrize("seq_len", [1, 7, 31, 33, 1000, 1023, 1025, 2049, 3 * 1024 + 517])
+def test_query_tokens_covered_once(tile_tokens, warps, seq_len):
+    # Any tile and block size gives the same output only if every token is
+    # handled by exactly one warp, and never by a CTA outside its tile.
+    owners = query_token_owners(seq_len, tile_tokens, warps)
+    assert all(len(o) == 1 for o in owners)
+    for token, ((cta, _, _),) in enumerate(owners):
+        assert cta == token // tile_tokens
 
 
 def butterfly_sum(x: torch.Tensor) -> torch.Tensor:

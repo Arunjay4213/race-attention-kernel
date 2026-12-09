@@ -1,7 +1,7 @@
 // PyTorch bindings for the non-causal RACE kernels (race_fwd.cu,
 // race_fwd_tc.cu, race_bwd.cu).
 //
-//   forward(q, k, v, W, beta, tensor_cores=False) -> o
+//   forward(q, k, v, W, beta, tensor_cores=False, query_tile_tokens=0, query_threads=0) -> o
 //   forward_debug(q, k, v, W, beta, tensor_cores=False) -> (o, A, B)
 //   forward_train(q, k, v, W, beta, tensor_cores=False) -> (o, bucket_totals)
 //   backward(grad_o, q, k, v, W, beta, bucket_totals) -> (dq, dk, dv, dbeta)
@@ -120,7 +120,8 @@ std::tuple<at::Tensor, at::Tensor> run_forward(const at::Tensor& q, const at::Te
                                                const at::Tensor& v, const at::Tensor& W,
                                                const at::Tensor& beta,
                                                const race::ForwardShape& shape,
-                                               bool tensor_cores) {
+                                               bool tensor_cores,
+                                               const race::QueryLaunch& query_launch = {}) {
     const c10::cuda::CUDAGuard device_guard(q.device());
     at::Tensor out = at::empty_like(q);
     if (shape.seq_len == 0 || shape.batch_heads == 0) return {out, at::Tensor()};
@@ -134,14 +135,32 @@ std::tuple<at::Tensor, at::Tensor> run_forward(const at::Tensor& q, const at::Te
     const auto launch = tensor_cores ? race::race_forward_tc : race::race_forward;
     C10_CUDA_CHECK(launch(bf16_ptr(q), bf16_ptr(k), bf16_ptr(v), W.data_ptr<float>(),
                           beta_device.data_ptr<float>(), workspace.data_ptr<float>(),
-                          bf16_ptr(out), shape, stream));
+                          bf16_ptr(out), shape, stream, query_launch));
     return {out, workspace};
 }
 
+// query_tile_tokens and query_threads force the query pass launch shape for
+// tests; 0 picks automatically. The output is the same for every valid value.
 at::Tensor forward(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
-                   const at::Tensor& W, const at::Tensor& beta, bool tensor_cores) {
+                   const at::Tensor& W, const at::Tensor& beta, bool tensor_cores,
+                   int64_t query_tile_tokens, int64_t query_threads) {
     const race::ForwardShape shape = validate_inputs(q, k, v, W, beta, tensor_cores);
-    return std::get<0>(run_forward(q, k, v, W, beta, shape, tensor_cores));
+    const bool tile_ok = query_tile_tokens == 0 ||
+                         (query_tile_tokens >= 32 && query_tile_tokens <= race::kQueryTileTokens &&
+                          (query_tile_tokens & (query_tile_tokens - 1)) == 0);
+    TORCH_CHECK(tile_ok, "query_tile_tokens must be 0 or a power of two in [32, ",
+                race::kQueryTileTokens, "], got ", query_tile_tokens);
+    if (tensor_cores) {
+        TORCH_CHECK(query_threads == 0 || query_threads == 256,
+                    "query_threads must be 0 or 256 with tensor_cores, got ", query_threads);
+    } else {
+        TORCH_CHECK(query_threads == 0 || query_threads == 256 || query_threads == 512,
+                    "query_threads must be 0, 256 or 512, got ", query_threads);
+    }
+    race::QueryLaunch query_launch;
+    query_launch.tile_tokens = static_cast<int>(query_tile_tokens);
+    query_launch.threads = static_cast<int>(query_threads);
+    return std::get<0>(run_forward(q, k, v, W, beta, shape, tensor_cores, query_launch));
 }
 
 // Tile 0 of the forward workspace, [B, H, L, R * (d + 1)]. Cloned so that
@@ -242,7 +261,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "Non-causal RACE Attention forward and backward (bf16 CUDA kernels)";
     m.def("forward", &forward, "RACE forward: o = race(q, k, v, W, beta)", pybind11::arg("q"),
           pybind11::arg("k"), pybind11::arg("v"), pybind11::arg("W"), pybind11::arg("beta"),
-          pybind11::arg("tensor_cores") = false);
+          pybind11::arg("tensor_cores") = false, pybind11::arg("query_tile_tokens") = 0,
+          pybind11::arg("query_threads") = 0);
     m.def("forward_debug", &forward_debug,
           "RACE forward that also returns the reduced bucket sums (o, A, B)", pybind11::arg("q"),
           pybind11::arg("k"), pybind11::arg("v"), pybind11::arg("W"), pybind11::arg("beta"),

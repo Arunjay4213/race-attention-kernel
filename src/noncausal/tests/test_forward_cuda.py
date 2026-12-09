@@ -224,6 +224,51 @@ def test_rejects_invalid_inputs(race, tensor_cores):
             pytest.fail(f"accepted {label}")
 
 
+QUERY_TILES = [32, 128, 256, 512, 1024]
+QUERY_LAUNCH_SEQ_LENS = [1, 31, 1023, 1025, 2**11 + 7, 2**14, 2**15 + 513]
+QUERY_LAUNCH_SHAPES = [  # (batch, heads, head_dim, L, P)
+    (1, 1, 128, 2, 2),
+    (1, 1, 128, 4, 4),
+    (2, 3, 64, 3, 5),
+]
+
+
+@pytest.mark.parametrize("seq_len", QUERY_LAUNCH_SEQ_LENS)
+@pytest.mark.parametrize("shape", QUERY_LAUNCH_SHAPES)
+def test_query_launch_shape_is_bitwise_invisible(race, tensor_cores, seq_len, shape):
+    # A token's output depends only on its own query row and the reduced
+    # totals, so every tile and block size must give the same bits.
+    batch, heads, head_dim, num_tables, num_planes = shape
+    q, k, v, W = make_bf16_inputs(case_seed(seq_len, *shape), batch, heads, seq_len, head_dim,
+                                  num_tables, num_planes, device="cuda")
+    beta = torch.tensor(BETA, device="cuda")
+
+    def run(tile_tokens: int, threads: int) -> torch.Tensor:
+        return race.forward(q, k, v, W, beta, tensor_cores=tensor_cores,
+                            query_tile_tokens=tile_tokens, query_threads=threads)
+
+    expected = run(1024, 256)
+    assert torch.equal(run(0, 0), expected)
+    thread_counts = [256] if tensor_cores else [256, 512]
+    for tile_tokens, threads in itertools.product(QUERY_TILES, thread_counts):
+        assert torch.equal(run(tile_tokens, threads), expected), (tile_tokens, threads)
+    for threads in thread_counts:
+        assert torch.equal(run(0, threads), expected), threads
+
+
+def test_rejects_invalid_query_launch(race, tensor_cores):
+    q, k, v, W = make_bf16_inputs(10, 1, 1, 64, 64, 2, 2, device="cuda")
+    beta = torch.tensor(1.0)
+    bad = [(16, 0), (48, 0), (2048, 0), (-32, 0), (0, 128), (0, 1024), (0, -256)]
+    if tensor_cores:
+        bad.append((0, 512))
+    for tile_tokens, threads in bad:
+        with pytest.raises(RuntimeError, match="query_"):
+            race.forward(q, k, v, W, beta, tensor_cores=tensor_cores,
+                         query_tile_tokens=tile_tokens, query_threads=threads)
+            pytest.fail(f"accepted tile {tile_tokens}, threads {threads}")
+
+
 def offset_view(t: torch.Tensor, offset_elements: int) -> torch.Tensor:
     """A contiguous copy of t whose data starts offset_elements into a fresh allocation."""
     storage = torch.empty(t.numel() + offset_elements, dtype=t.dtype, device=t.device)
