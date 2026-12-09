@@ -35,7 +35,7 @@ If Den underflows to exactly 0 (only possible for very large β), the output row
 | `kernels/race_bwd.h` | plain C++ backward launcher API and backward workspace layout |
 | `kernels/race_bwd.cu` | the backward's query-gradient, key-gradient and β-reduce kernels and launchers |
 | `kernels/race_internal.cuh` | shared launch constants, dispatch, and the bucket build kernel (forward A/B and backward dA/dB) |
-| `kernels/race_common.cuh` | device helpers: bf16 vector I/O, warp all-reduce, sigmoid pair, corner probability, corner reduce-scatter |
+| `kernels/race_common.cuh` | device helpers: bf16 vector I/O, warp all-reduce, plane projection, sigmoid pair, corner probability from per-plane lanes, corner reduce-scatter |
 | `kernels/torch_binding.cpp` | `forward`, `forward_debug(...) -> (o, A, B)`, `forward_train(...) -> (o, bucket_totals)`, each with `tensor_cores=False`, and `backward(...) -> (dq, dk, dv, dbeta)` |
 | `build.py` | JIT build via `torch.utils.cpp_extension.load`, `load_extension()` |
 | `tests/test_reference.py` | CPU tests of the forward reference |
@@ -59,6 +59,11 @@ The binding's functions are not differentiable; `ops.race_attention` is.
 2. `tree_reduce_pass_kernel`: sums the per-tile partials in place, 8 tiles per launch with a fixed pairwise tree, ⌈log₈(tiles)⌉ launches.
    The order depends only on N, so results are bitwise reproducible.
 3. `query_kernel`: grid (⌈N/1024⌉, B·H); loads the final A, B and all planes into dynamic shared memory (up to 80 KB, opted in above 48 KB), one warp per query token, one reciprocal per token, bf16 store.
+
+Hashing a token (kernels 1 and 3): each projection is a warp-wide dot product that every lane receives bitwise identical.
+Lane j keeps the projection of one (token, table, plane) and evaluates tanh and the sigmoid pair for it, so each runs once per plane instead of in all 32 lanes; the pairs are then shuffled to the corner lanes, and lane r multiplies the P factors of corner r in plane order.
+The query kernel puts plane t of table l in lane l·P + t, the bucket build puts plane t of the warp's i-th staged token (2 per stage) in lane i·P + t.
+The functions and their inputs are the same as when every lane evaluated every plane, so the results are too.
 
 ### Tensor-core forward (`tensor_cores=True`)
 

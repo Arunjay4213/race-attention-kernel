@@ -141,6 +141,8 @@ The kernels in `src/noncausal/kernels/` follow this design with these difference
   The order depends only on N, so results are still bitwise reproducible.
 - β is read from device memory (a one-element tensor), so a trainable β on the GPU never needs a host sync (`.item()`) per call.
 - Lane r computes φ[r] directly as a P-term product (lanes in parallel) instead of one thread building all R values with a product tree.
+  The projections are warp-wide dot products that every lane receives; lane j then evaluates tanh and the sigmoid pair of plane j once per token, and the pairs are shuffled to the corner lanes.
+  The query kernel gives lane l·P + t to plane t of table l (at most 20 lanes), and the bucket build gives lane i·P + t to plane t of the warp's i-th staged token (at most 10 lanes).
 - The query kernel uses grid (⌈N/1024⌉, B·H) with one warp per query token.
   It loads the final A, B and all planes into dynamic shared memory (up to 80 KB, opted in above 48 KB).
 - The workspace is one fp32 buffer of shape [tiles, B·H, L, R·(d+1)], tiles = ⌈N/2048⌉.
