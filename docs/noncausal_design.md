@@ -140,6 +140,7 @@ The kernels in `src/noncausal/kernels/` follow this design with these difference
   The whole reduction is still one binary tree over tiles, but it takes ⌈log₈(tiles)⌉ launches instead of ⌈log₂(tiles)⌉.
   The order depends only on N, so results are still bitwise reproducible.
 - β is read from device memory (a one-element tensor), so a trainable β on the GPU never needs a host sync (`.item()`) per call.
+  The binding reads a CPU β on the host and fills a new device scalar with it, and `ops.race_attention` makes a float β on the GPU directly, so neither form syncs the stream either.
 - Lane r computes φ[r] directly as a P-term product (lanes in parallel) instead of one thread building all R values with a product tree.
 - The query kernel uses grid (⌈N/1024⌉, B·H) with one warp per query token.
   It loads the final A, B and all planes into dynamic shared memory (up to 80 KB, opted in above 48 KB).

@@ -44,11 +44,14 @@ If Den underflows to exactly 0 (only possible for very large β), the output row
 | `tests/test_backward_emulation.py` | the same for the backward: reduce-scatter, layouts, fp32 data flow |
 | `tests/test_forward_cuda.py` | forward GPU tests (skipped without CUDA) |
 | `tests/test_backward_cuda.py` | backward and autograd GPU tests (skipped without CUDA) |
+| `tests/test_host_cuda.py` | GPU tests of how β reaches the kernels: every form gives the same bits, and a float or CPU β does not synchronize |
 | `tests/numerics.py` | input generation and the derived tolerances |
 | `bench/bench_forward.py` | forward timing against the HBM roofline, `--variant fp32`, `tc` or `both` |
 | `bench/bench_backward.py` | backward and forward + backward timing against the HBM roofline |
+| `bench/bench_host.py` | wall-clock host time per `ops.race_attention` call for a float, CPU and CUDA β, no synchronization between calls |
 
 Inputs: q, k, v are [B, H, N, d] bf16 contiguous CUDA tensors with identical shapes, W is [L, P, d] fp32, β is a one-element tensor (CPU or CUDA).
+A CUDA β is read by the kernels in place; a CPU β is read on the host and written into a new device scalar, so neither waits for the stream (`beta.to(q.device())` on a CPU tensor would copy and then synchronize).
 Limits: d ∈ {64, 128}, P ∈ {1..5}, L ∈ {1..4}, B·H ≤ 65535, N ≤ 2³¹ − 2049.
 The binding's functions are not differentiable; `ops.race_attention` is.
 
@@ -88,6 +91,8 @@ Size example: N = 2²⁰, B·H = 4, L = 4, P = 4, d = 128 gives 512 · 4 · 4 ·
 ## Backward
 
 `ops.race_attention(q, k, v, W, beta)` is differentiable in q, k, v and β (W is fixed; passing a W that requires grad raises).
+β may be a float, which becomes an fp32 scalar on q's device (a fill kernel, no synchronization), or a one-element tensor on any device.
+The one synchronizing step is copying dβ back to a CPU β that requires grad.
 The derivation is in `BACKWARD_DERIVATION.md`.
 
 Saved for backward: q, k, v, W, β and the reduced A, B as `bucket_totals` [B, H, L, R·(d+1)] fp32, L·R·(d+1) floats per head (33 KB at P = 4, L = 4, d = 128).
@@ -120,6 +125,7 @@ python -m pytest -q tests/test_forward_cuda.py    # GPU
 python -m pytest -q tests/test_backward_cuda.py   # GPU
 python bench/bench_forward.py                     # N = 2^14 .. 2^20, d = 128, B·H = 4, both variants
 python bench/bench_backward.py                    # same grid, backward and forward + backward
+python bench/bench_host.py                        # N = 2^10 .. 2^14, host time per call by kind of β
 ```
 
 Compile-only check without a GPU or torch:

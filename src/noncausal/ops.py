@@ -6,6 +6,8 @@
 
 W ([L, P, d] fp32) is a fixed random buffer and never receives a gradient.
 beta is a one-element tensor (typically an nn.Parameter) or a Python float.
+Neither a float nor a CPU tensor beta makes the call wait for the GPU; only
+the gradient of a CPU beta is copied back synchronously.
 The math, the saved tensors and the gradient formulas are in
 BACKWARD_DERIVATION.md; shapes and limits are those of the forward (README.md).
 """
@@ -81,5 +83,7 @@ def race_attention(
     if W.requires_grad:
         raise ValueError("W is a fixed random buffer and has no gradient; pass W.detach()")
     if not isinstance(beta, torch.Tensor):
-        beta = torch.tensor(float(beta), dtype=torch.float32)
+        # Made on q's device by a fill kernel: a CPU scalar would have to be
+        # copied over, and that copy waits for the stream to drain.
+        beta = torch.full((), float(beta), dtype=torch.float32, device=q.device)
     return RaceAttentionFunction.apply(q, k, v, W, beta)

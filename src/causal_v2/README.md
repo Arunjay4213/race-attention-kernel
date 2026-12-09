@@ -36,12 +36,14 @@ This is not the repo's per-bucket normalization (`src/race_baseline.py`); `refer
 | `tests/test_reference.py` | CPU tests of the references and the emulation |
 | `tests/test_kernel_layout.py` | CPU checks of both variants' index math, launch shapes and shared-memory layouts |
 | `tests/test_forward_cuda.py` | GPU tests of both variants (skipped without CUDA) |
+| `tests/test_host_cuda.py` | GPU tests that a CPU β gives the same bits as a CUDA β and does not synchronize |
 | `tests/causal_numerics.py` | GPU input generation and the derived tolerances of both variants |
 | `bench/bench_causal.py` | timing against the HBM roofline and the PyTorch chunked forward, `--variant v2a` or `v2b` |
 
 The kernels include `src/noncausal/kernels/race_common.cuh` and `race_internal.cuh` by relative path; nothing under `src/noncausal/` is modified.
 
 Inputs: q, k, v are [B, H, T, d] bf16 contiguous CUDA tensors with identical shapes and 16-byte aligned data, W is [L, P, d] fp32, β is a one-element tensor (CPU or CUDA).
+A CPU β is read on the host and written into a new device scalar, so it does not wait for the stream the way `beta.to(q.device())` would.
 Limits: d ∈ {64, 128}, P ∈ {1..5}, L ∈ {1..4}, B·H ≤ 65535, T ≤ 2³¹ − 4098, and the output pass must fit the GPU's shared memory (see below).
 Forward only: the binding is not an autograd function.
 

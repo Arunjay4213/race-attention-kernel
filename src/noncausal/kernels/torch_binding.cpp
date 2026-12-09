@@ -15,7 +15,8 @@
 //
 // q, k, v: [B, H, N, d] bf16 CUDA, contiguous, identical shapes.
 // W: [L, P, d] fp32 on the same device. beta: one-element floating tensor on
-// any device (a CUDA beta is read by the kernels in place, no host sync).
+// any device (a CUDA beta is read by the kernels in place; a CPU beta is read
+// on the host and filled into a device scalar; neither syncs the stream).
 // o: [B, H, N, d] bf16. A: [B, H, L, R] fp32. B: [B, H, L, R, d] fp32.
 // bucket_totals: [B, H, L, R * (d + 1)] fp32, the reduced A and B in the
 // kernels' slice layout (B rows, then A), which is all the backward needs
@@ -94,6 +95,16 @@ race::ForwardShape validate_inputs(const at::Tensor& q, const at::Tensor& k, con
     return shape;
 }
 
+// beta as fp32 on q's device; the kernels read one float from it. A CPU beta
+// is not moved with beta.to(q.device()): that copy synchronizes the stream,
+// waiting for every kernel queued before it.
+at::Tensor beta_on_device(const at::Tensor& beta, const at::Tensor& q) {
+    if (beta.is_cpu()) {
+        return at::full({}, beta.to(at::kFloat).item<float>(), q.options().dtype(at::kFloat));
+    }
+    return beta.to(q.device(), at::kFloat).contiguous();
+}
+
 const __nv_bfloat16* bf16_ptr(const at::Tensor& t) {
     return reinterpret_cast<const __nv_bfloat16*>(t.data_ptr<at::BFloat16>());
 }
@@ -114,7 +125,7 @@ std::tuple<at::Tensor, at::Tensor> run_forward(const at::Tensor& q, const at::Te
     at::Tensor out = at::empty_like(q);
     if (shape.seq_len == 0 || shape.batch_heads == 0) return {out, at::Tensor()};
 
-    const at::Tensor beta_device = beta.to(q.device(), at::kFloat).contiguous();
+    const at::Tensor beta_device = beta_on_device(beta, q);
     at::Tensor workspace = at::empty({static_cast<int64_t>(race::workspace_floats(shape))},
                                      q.options().dtype(at::kFloat));
     const cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
@@ -179,7 +190,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> backward(
     at::Tensor grad_beta = at::zeros({}, q.options().dtype(at::kFloat));
     if (shape.seq_len == 0 || shape.batch_heads == 0) return {grad_q, grad_k, grad_v, grad_beta};
 
-    const at::Tensor beta_device = beta.to(q.device(), at::kFloat).contiguous();
+    const at::Tensor beta_device = beta_on_device(beta, q);
     // The caching allocator aligns every block to at least 256 bytes, which
     // covers the 16 bytes race_backward requires.
     at::Tensor workspace = at::empty({static_cast<int64_t>(race::backward_workspace_floats(shape))},
