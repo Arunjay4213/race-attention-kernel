@@ -162,7 +162,7 @@ Without that bound the round trip exceeds the backward tolerance by up to 7.2× 
 For the backward:
 
 - `corner_reduce_scatter` (`race_common.cuh`): the lane and corner bookkeeping of the grouped folds. `tests/test_backward_emulation.py` runs the same algorithm lane by lane, so a mismatch there points at the CUDA transcription.
-- The `__syncwarp` placement in `query_grad_kernel` and `key_grad_kernel`: lanes 0..R−1 and 0..P−1 write per-warp scratch that every lane reads after the next `__syncwarp`.
+- The `__syncwarp` placement in `query_grad_kernel` and `key_grad_kernel`: lanes 0..R−1 (φ, y), lanes 0..L·P−1 (u and the sigmoids, lane l·P + t for plane t of table l) and lanes 0..P−1 (dℒ/dz) write per-warp scratch that every lane reads after the next `__syncwarp`.
 - `reciprocal` in `race_bwd.cu` (hardware approximation plus one Newton step, used for the sigmoids and 1/Den): if dq or dk is off by about 1 ulp everywhere, compare it with `1.0f / x`.
 - The weighted staging in `bucket_build_kernel<D, P, true>`: the per-token pair (1/Den, dDen) scales the value row and the mass.
 - The launch bound `__launch_bounds__(256, 4)` on the per-token kernels caps them at 64 registers; if a future nvcc spills there, the ptxas report will say so.

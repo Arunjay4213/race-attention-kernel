@@ -5,6 +5,8 @@ way test_kernel_emulation.py mirrors the forward:
   - corner_reduce_scatter, run lane by lane, delivers the sum of partial(r)
     for r = lane & (R - 1) on every lane and calls partial in order 0..R-1,
   - corner_allreduce_sum sums one copy of the R corner values,
+  - the first pass, with one lane per (table, plane) for the activations,
+    gives bitwise the same u, sigmoids and phi as evaluating them per plane,
   - the per-token kernels' shared-memory layouts are aligned, disjoint and
     fit the smallest opt-in limit, and the backward workspace regions are
     aligned and disjoint,
@@ -258,6 +260,78 @@ def hash_grad_fp32(weighted, u, prob_plus, prob_minus, W, beta: float):
         for t in range(num_planes):
             dx = dx + grad_z[..., table, t, None] * W[table, t]
     return dx, (u * h).flatten(-2)
+
+
+def hash_lanes_fp32(x: torch.Tensor, W: torch.Tensor, beta: float, tables_per_call: int):
+    """hash_to_scratch on one token, lane by lane. x [D] -> phi [L, R], hash [L, 3, P].
+
+    Each call of hash_planes_to_scratch covers `tables_per_call` tables: lane
+    table * P + t keeps the butterfly sum of plane t, then every lane runs one
+    tanh and one sigmoid pair, lanes below tables * P write the hash scratch,
+    and after the __syncwarp every lane builds phi from the scratch in plane
+    order. Unwritten scratch stays NaN so that a stray read shows up.
+    """
+    num_tables, num_planes, head_dim = W.shape
+    corners = 1 << num_planes
+    vec = head_dim // 32
+    hash_s = torch.full((num_tables, 3, num_planes), float("nan"))
+    probs_s = torch.full((num_tables, corners), float("nan"))
+    for first in range(0, num_tables, tables_per_call):
+        tables = min(tables_per_call, num_tables - first)
+        plane_sum = torch.zeros(32)
+        for table in range(tables):
+            for t in range(num_planes):
+                lane_parts = (x * W[first + table, t]).reshape(32, vec)
+                partial = lane_parts[:, 0]
+                for j in range(1, vec):
+                    partial = partial + lane_parts[:, j]
+                lane = table * num_planes + t
+                plane_sum[lane] = butterfly_sum(partial)
+        projection = torch.tanh(plane_sum)
+        prob_plus, prob_minus = sigmoid_pair_fp32(2.0 * beta * projection)
+        for lane in range(tables * num_planes):
+            table, t = divmod(lane, num_planes)
+            hash_s[first + table, :, t] = torch.stack([projection[lane], prob_plus[lane], prob_minus[lane]])
+        for table in range(first, first + tables):
+            for lane in range(32):
+                corner = lane & (corners - 1)
+                phi = torch.tensor(1.0)
+                for t in range(num_planes):
+                    plus = (corner >> (num_planes - 1 - t)) & 1
+                    phi = phi * hash_s[table, 1 if plus else 2, t]
+                if lane < corners:
+                    probs_s[table, lane] = phi
+    return probs_s, hash_s
+
+
+@pytest.mark.parametrize("num_tables", [1, 2, 3, 4])
+@pytest.mark.parametrize("num_planes", PLANE_COUNTS)
+def test_plane_lanes_are_distinct(num_planes, num_tables):
+    lanes = {table * num_planes + t for table in range(num_tables) for t in range(num_planes)}
+    assert len(lanes) == num_tables * num_planes
+    assert max(lanes) < 32
+    for lane in lanes:
+        table, t = divmod(lane, num_planes)
+        assert table < num_tables and t < num_planes
+
+
+@pytest.mark.parametrize("all_tables", [True, False])
+@pytest.mark.parametrize("num_tables", [1, 2, 3, 4])
+@pytest.mark.parametrize("num_planes", PLANE_COUNTS)
+@pytest.mark.parametrize("head_dim", HEAD_DIMS)
+def test_lane_parallel_hash_matches_per_plane(head_dim, num_planes, num_tables, all_tables):
+    generator = torch.Generator().manual_seed(head_dim * 100 + num_planes * 10 + num_tables)
+    W = torch.randn(num_tables, num_planes, head_dim, generator=generator) / head_dim**0.5
+    # Rows from small to saturating projections.
+    x = torch.randn(4, head_dim, generator=generator) * torch.tensor([0.1, 1.0, 3.0, 30.0])[:, None]
+    for beta in (0.125, 1.0, 4.0):
+        phi, u, prob_plus, prob_minus = soft_hash_fp32(x[None], W, beta)
+        for token in range(x.shape[0]):
+            probs_s, hash_s = hash_lanes_fp32(x[token], W, beta, num_tables if all_tables else 1)
+            assert torch.equal(hash_s[:, 0], u[0, token])
+            assert torch.equal(hash_s[:, 1], prob_plus[0, token])
+            assert torch.equal(hash_s[:, 2], prob_minus[0, token])
+            assert torch.equal(probs_s, phi[0, token])
 
 
 def reduce_beta_partials(beta_terms: torch.Tensor) -> torch.Tensor:
