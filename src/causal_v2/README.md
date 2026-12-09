@@ -75,6 +75,7 @@ The variant sets C and the automatic tile length, so pass the same `tensor_cores
    It loads the tile's prefix into shared memory and walks the tile's sub-chunks of C tokens in order.
    Per sub-chunk: stage Q, K, V (16-byte loads); Φ_Q and Φ_K (one thread per (side, table, token), rows past the end get Φ_K = 0); G = tril(Φ_Q Φ_Kᵀ) with Den = Φ_Q·A + rowsum(G) folded in by a half-warp shuffle; Num = Φ_Q B + G V, times 1/Den, stored as bf16; then A += colsum(Φ_K) and B += Φ_Kᵀ V.
    The products use register micro-tiles of at most 16 accumulators per thread on a 16×16 thread grid, with 5 barriers per sub-chunk and no atomics.
+   Shared memory stores tokens, G rows and the V and state columns in a permuted order, so the values a thread uses in one step of a product are adjacent: one 8- or 16-byte load per operand per step instead of one 4-byte load per value (the comment above `OutputSmemLayout` in `kernels/race_causal_fwd.cu` has the slots, strides and bank analysis).
 
 Tile length T_blk (both variants): the smallest power of two ≥ C whose state traffic 16·S·(d+1)/T_blk bytes per token is at most 5% of the 12·d bytes of Q/K/V/O traffic (2048 for config A, 4096 for config B), shrunk for short sequences to about 4 waves of K3 CTAs, never below C.
 Sub-chunk C (v2a): 64 when 64·d ≤ 4096 and the L = 4 footprint fits 99 KiB (the sm_89 limit), else 32; so C = 64 for d = 64 with P ≤ 4 and C = 32 otherwise. v2b uses C = 32 throughout (see the v2b section).
@@ -88,11 +89,14 @@ v2a K3 dynamic shared memory (KiB) by (d, P) for L = 1..4; the opt-in limits are
 
 | d | P | C | L = 1 | L = 2 | L = 3 | L = 4 |
 |---|---|---|---|---|---|---|
-| 64 | 1 | 64 | 27.3 | 29.0 | 30.8 | 32.5 |
-| 64 | 4 | 64 | 38.6 | 51.6 | 64.7 | 77.75 |
-| 64 | 5 | 32 | 30.1 | 47.5 | 64.9 | 82.25 |
-| 128 | 4 | 32 | 38.8 | 52.9 | 66.9 | 81.0 |
-| 128 | 5 | 32 | 51.4 | 78.0 | 104.6 | 131.25 |
+| 64 | 1 | 64 | 27.5 | 29.3 | 31.1 | 32.9 |
+| 64 | 4 | 64 | 39.1 | 52.4 | 65.7 | 79.0 |
+| 64 | 5 | 32 | 30.1 | 47.75 | 65.4 | 83.0 |
+| 128 | 4 | 32 | 38.4 | 52.6 | 66.8 | 81.0 |
+| 128 | 5 | 32 | 51.1 | 78.0 | 104.9 | 131.75 |
+
+Regions (R = C/16): x_q and x_k bf16 [C][d+2], with G fp32 [C][C+R] and 1/Den on top of them once Φ exists; x_v bf16 [C][d+4] (d = 64) or [C][d] (d = 128); the planes; Φ fp32 [S][2C+R] (the Φ_Q and Φ_K slots of feature s side by side, one padding); B fp32 [S][d]; A fp32 [S].
+The two CTAs of d = 128, P = 4, L = 4 still fill an A100 SM exactly (2 × (81 + 1) KiB); d = 64, P = 3, L = 1 no longer fits three CTAs in a 100 KiB SM (32.7 KiB, was 32.3).
 
 d = 128, P = 5 with L ≥ 3 does not fit L40S; the binding refuses it there with a message and the GPU tests skip it.
 The plan's DV_SPLIT fallback for that case is not implemented.
@@ -103,12 +107,12 @@ The plan's DV_SPLIT fallback for that case is not implemented.
 |---|---|---|---|---|
 | `tile_sums_kernel<d, P>` | 31-61 | 38-64 | 31-63 | 0 |
 | `tile_scan_kernel` | 47 | 47 | 47 | 0 |
-| `output_pass_kernel<64, 1..4, 64>` | 80 | 80 | 80 | 0 |
-| `output_pass_kernel<64, 5, 32>` | 76 | 76 | 80 | 0 |
-| `output_pass_kernel<128, 1..5, 32>` | 71-80 | 72-80 | 72-80 | 0 |
+| `output_pass_kernel<64, 1..4, 64>` | 75-78 | 75-78 | 78-80 | 0 |
+| `output_pass_kernel<64, 5, 32>` | 78 | 78 | 79 | 0 |
+| `output_pass_kernel<128, 1..5, 32>` | 77-80 | 77-80 | 77-80 | 0 |
 
 K3 uses `__launch_bounds__(256, 3)` (at most 80 registers).
-A 64-register cap would add 4-32 bytes of spills in the C = 64 instantiations and would not add a resident CTA, because at the benchmarked shapes shared memory already limits K3 to 1 CTA per SM on L40S and 2 on A100 and H100.
+A 64-register cap would spill in several instantiations and would not add a resident CTA, because at the benchmarked shapes shared memory already limits K3 to 1 CTA per SM on L40S and 2 on A100 and H100.
 
 ## Build, test, benchmark
 

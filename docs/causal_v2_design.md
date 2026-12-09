@@ -938,7 +938,13 @@ v2a follows this design with these differences (the reasons are in the header of
 - **The state update walks the S rows in passes** of 64 (d = 64) or 32 (d = 128) rows, so its register tile stays at 16 accumulators for any L.
   A is updated by threads 0..S-1 in the same phase, instead of by the 16 threads with tx = 0.
 - **K3 uses `__launch_bounds__(256, 3)`** (at most 80 registers per thread) instead of (256, 2).
-  A 64-register cap would add 4-32 bytes of spills in the C = 64 instantiations and would not add a resident CTA, because at the benchmarked shapes shared memory already limits K3 to 1 CTA per SM on L40S and 2 on A100 and H100.
+  A 64-register cap would spill in several instantiations and would not add a resident CTA, because at the benchmarked shapes shared memory already limits K3 to 1 CTA per SM on L40S and 2 on A100 and H100.
+- **K3 shared memory is laid out for wide loads** instead of the odd-word strides of section 6.2.
+  Thread (ty, tx) owns rows ty + 16a and columns tx + 16b; tokens (the Φ columns and the G columns), V columns and state columns are stored permuted so that the values a thread needs in one step of a product sit next to each other, 8 or 16 bytes aligned.
+  Φ is stored transposed, one row per feature with the Φ_Q and Φ_K slots side by side, G as [key][query], and A apart from B.
+  Each step of G, the carry and the intra product then reads one vector per operand instead of one float per value (8 loads per step become 2 at config A).
+  Row strides of Φ and G are C/16 words mod 32, so lanes that walk rows (the Den terms, the A update, the G stores) still spread over the banks.
+  Config A needs 79.0 KiB (was 77.75), d = 128, P = 4, L = 4 stays at 81.0 KiB, and config B needs 131.75 KiB; the slots, strides and the bank analysis are in the comment above `OutputSmemLayout` in `src/causal_v2/kernels/race_causal_fwd.cu`.
 - **The workspace keeps the non-causal layout**, fp32 [tiles, B·H, L, R·(d+1)], where in each slice B[r][c] is at r·d + c and A[r] at R·d + r, instead of the split ws_B and ws_A of section 4.
   The size is the same: at T = 2²¹, B·H = 8, config A with T_blk = 2048 it is 1024 · 8 · 4 · 1040 floats = 130 MiB.
 - **K1 is not the non-causal K1 binary unchanged** (section 4).

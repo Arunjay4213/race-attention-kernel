@@ -7,11 +7,17 @@ within the shared-memory limits.
 
 v2a:
   - the sub-chunk choice C(D, P) and the output-pass shared-memory layout,
+    with the footprints and the resident CTAs per SM they allow,
+  - the permuted slots of tokens, V columns and state columns: bijections,
+    every vector access aligned to its width, the hot accesses free of bank
+    conflicts,
   - step 1 loads: every (tensor, row, 16-byte vector) once,
   - step 2 features: every (side, table, token) once, one (side, table) per warp,
   - step 3 G and step 5 Num micro-tiles: every element once, rows owned by
     half-warps (the Den shuffle reduction relies on it),
   - step 6 update: every state element B[s][c] once, A[s] once,
+  - one sub-chunk run through the layout at index level (float64) against
+    the direct formulas for G, Den, Num and the state update,
   - the default tile length rule gives 2048 (config A) and 4096 (config B).
 v2b:
   - the launch shapes (warps, C) of both kernels and the resulting residency,
@@ -27,6 +33,7 @@ from __future__ import annotations
 
 import itertools
 
+import numpy as np
 import pytest
 
 THREADS = 256
@@ -46,30 +53,49 @@ def align16(n: int) -> int:
     return (n + 15) & ~15
 
 
+def value_stride(head_dim: int) -> int:
+    """bf16 per staged V row."""
+    return head_dim + 4 if head_dim == 64 else head_dim
+
+
+def phi_stride(chunk: int) -> int:
+    """Floats per phi row: Phi_Q slots, Phi_K slots, R floats of padding."""
+    return 2 * chunk + chunk // GRID_SIDE
+
+
+def gram_stride(chunk: int) -> int:
+    return chunk + chunk // GRID_SIDE
+
+
+# G and 1 / Den overwrite x_q and x_k, which are dead once Phi exists.
+ALIASED_REGIONS = ("gram", "inv_den")
+
+
 def smem_layout(head_dim: int, num_planes: int, chunk: int, num_tables: int) -> dict[str, tuple[int, int]]:
     """(byte offset, byte length) of each region, mirroring output_smem_layout."""
     features = num_tables << num_planes
     x_bytes = align16(chunk * (head_dim + 2) * 2)
-    phi_bytes = align16(chunk * (features + 1) * 4)
-    planes = 3 * x_bytes
-    phi_q = planes + align16(num_tables * num_planes * head_dim * 4)
-    phi_k = phi_q + phi_bytes
-    state = phi_k + phi_bytes
-    inv_den = state + align16(features * (head_dim + 1) * 4)
+    gram_bytes = align16(chunk * gram_stride(chunk) * 4)
+    x_v = max(2 * x_bytes, gram_bytes + align16(chunk * 4))
+    planes = x_v + align16(chunk * value_stride(head_dim) * 2)
+    phi = planes + align16(num_tables * num_planes * head_dim * 4)
+    state = phi + align16(features * phi_stride(chunk) * 4)
+    state_a = state + align16(features * head_dim * 4)
     return {
         "x_q": (0, chunk * (head_dim + 2) * 2),
         "x_k": (x_bytes, chunk * (head_dim + 2) * 2),
-        "x_v": (2 * x_bytes, chunk * (head_dim + 2) * 2),
+        "gram": (0, chunk * gram_stride(chunk) * 4),
+        "inv_den": (gram_bytes, chunk * 4),
+        "x_v": (x_v, chunk * value_stride(head_dim) * 2),
         "planes": (planes, num_tables * num_planes * head_dim * 4),
-        "phi_q": (phi_q, chunk * (features + 1) * 4),
-        "phi_k": (phi_k, chunk * (features + 1) * 4),
-        "state": (state, features * (head_dim + 1) * 4),
-        "inv_den": (inv_den, chunk * 4),
+        "phi": (phi, features * phi_stride(chunk) * 4),
+        "state": (state, features * head_dim * 4),
+        "state_a": (state_a, features * 4),
     }
 
 
 def smem_total(head_dim: int, num_planes: int, chunk: int, num_tables: int) -> int:
-    offset, length = smem_layout(head_dim, num_planes, chunk, num_tables)["inv_den"]
+    offset, length = smem_layout(head_dim, num_planes, chunk, num_tables)["state_a"]
     return offset + align16(length)
 
 
@@ -89,20 +115,25 @@ def test_sub_chunk_choice_matches_the_plan():
     assert all(sub_chunk(64, p) == 64 for p in range(1, 5))
     assert sub_chunk(64, 5) == 32
     assert all(sub_chunk(128, p) == 32 for p in range(1, 6))
-    assert smem_total(64, 4, 64, 4) == 79_616       # 77.75 KiB, plan section 6.2
-    assert smem_total(128, 5, 32, 4) == 134_400     # 131.25 KiB, A100 and H100 only
+    assert smem_total(64, 4, 64, 4) == 80_896      # 79.0 KiB
+    assert smem_total(64, 5, 32, 4) == 84_992      # 83.0 KiB
+    assert smem_total(128, 4, 32, 4) == 82_944     # 81.0 KiB
+    assert smem_total(128, 5, 32, 4) == 134_912    # 131.75 KiB, A100 and H100 only
 
 
 @pytest.mark.parametrize("head_dim, num_planes, num_tables", list(all_shapes()))
 def test_smem_regions_are_aligned_disjoint_and_hold_the_gram_alias(head_dim, num_planes, num_tables):
     chunk = sub_chunk(head_dim, num_planes)
-    regions = sorted(smem_layout(head_dim, num_planes, chunk, num_tables).values())
+    layout = smem_layout(head_dim, num_planes, chunk, num_tables)
+    assert all(offset % 16 == 0 for offset, _ in layout.values())
+    regions = sorted(v for k, v in layout.items() if k not in ALIASED_REGIONS)
     for (offset, length), (next_offset, _) in zip(regions[:-1], regions[1:], strict=True):
-        assert offset % 16 == 0
         assert offset + length <= next_offset
-    # G [C][C + 1] fp32 overwrites x_q and x_k only.
-    x_v_offset = smem_layout(head_dim, num_planes, chunk, num_tables)["x_v"][0]
-    assert chunk * (chunk + 1) * 4 <= x_v_offset
+    # G and 1 / Den do not overlap each other and end below x_v.
+    gram_offset, gram_length = layout["gram"]
+    inv_den_offset, inv_den_length = layout["inv_den"]
+    assert gram_offset == 0 and gram_offset + gram_length <= inv_den_offset
+    assert inv_den_offset + inv_den_length <= layout["x_v"][0]
 
 
 @pytest.mark.parametrize("head_dim, num_planes, num_tables", list(all_shapes()))
@@ -114,14 +145,201 @@ def test_smem_fits_where_the_plan_says(head_dim, num_planes, num_tables):
     assert (total > OPTIN_LIMITS["sm_89"]) == too_big_for_l40s
 
 
-def test_strides_are_odd_words_for_conflict_free_column_walks():
+def resident_ctas(total: int, smem_per_sm: int) -> int:
+    """K3 CTAs per SM: shared memory (1 KiB reserved per CTA) or the 80-register cap."""
+    return min(3, smem_per_sm // (total + 1024))
+
+
+def test_benchmarked_shapes_keep_their_resident_ctas():
+    # d = 128, P = 4, L = 4 fills an A100 SM (164 KiB) with two CTAs exactly;
+    # the phi rows share one padding per feature so that this still holds.
+    assert resident_ctas(smem_total(128, 4, 32, 4), 164 * 1024) == 2
+    assert resident_ctas(smem_total(64, 4, 64, 4), 164 * 1024) == 2
+    assert resident_ctas(smem_total(64, 4, 64, 4), 228 * 1024) == 2
+    assert resident_ctas(smem_total(64, 5, 32, 4), 228 * 1024) == 2
+    for head_dim, num_planes in ((64, 4), (64, 5), (128, 4)):
+        assert resident_ctas(smem_total(head_dim, num_planes, sub_chunk(head_dim, num_planes), 4), 100 * 1024) == 1
+
+
+def test_strides():
     for head_dim in HEAD_DIMS:
-        assert ((head_dim + 2) // 2) % 2 == 1          # staged bf16 rows, in 32-bit words
-        assert (head_dim + 1) % 2 == 1                  # state rows
-    for num_tables, num_planes in itertools.product(TABLE_COUNTS, PLANE_COUNTS):
-        assert ((num_tables << num_planes) + 1) % 2 == 1  # phi rows
+        # Staged Q and K rows are read one row per lane: odd words hit 32 banks.
+        assert ((head_dim + 2) // 2) % 2 == 1
+        # V rows stay aligned for the kColTiles-wide loads.
+        assert value_stride(head_dim) % (head_dim // GRID_SIDE) == 0
     for chunk in (32, 64):
-        assert (chunk + 1) % 2 == 1                     # G rows
+        row_tiles = chunk // GRID_SIDE
+        # Rows stay aligned for the kRowTiles-wide loads, and consecutive
+        # rows start kRowTiles banks apart.
+        for stride in (phi_stride(chunk), gram_stride(chunk)):
+            assert stride % row_tiles == 0 and stride % 32 == row_tiles
+
+
+# ---------------------------------------------------------------------------
+# v2a permuted slots and per-thread accesses (mirrors OutputPassTraits)
+# ---------------------------------------------------------------------------
+
+STATE_GROUP = 4
+
+
+def token_pos(chunk: int, t: int) -> int:
+    return (chunk // GRID_SIDE) * (t % GRID_SIDE) + t // GRID_SIDE
+
+
+def value_pos(head_dim: int, c: int) -> int:
+    return (head_dim // GRID_SIDE) * (c % GRID_SIDE) + c // GRID_SIDE
+
+
+def state_pos(c: int) -> int:
+    b = c // GRID_SIDE
+    return STATE_GROUP * GRID_SIDE * (b // STATE_GROUP) + STATE_GROUP * (c % GRID_SIDE) + b % STATE_GROUP
+
+
+def feature_token(chunk: int, slot: int) -> int:
+    """Token of feature pair slot `slot` within one (side, table)."""
+    if chunk == 32:
+        return slot
+    half, group = slot // WARP, (slot % WARP) // 8
+    return GRID_SIDE * group + 8 * ((group // 2) ^ half) + slot % 8
+
+
+def grid(tid: int) -> tuple[int, int]:
+    return tid // GRID_SIDE, tid % GRID_SIDE
+
+
+def v2a_instantiations():
+    """(D, P, C) of every compiled output_pass_kernel."""
+    return [(d, p, sub_chunk(d, p)) for d, p in itertools.product(HEAD_DIMS, PLANE_COUNTS)]
+
+
+@pytest.mark.parametrize("head_dim, chunk", [(64, 64), (64, 32), (128, 32)])
+def test_slots_are_bijections_with_a_threads_values_adjacent(head_dim, chunk):
+    row_tiles, col_tiles = chunk // GRID_SIDE, head_dim // GRID_SIDE
+    assert sorted(token_pos(chunk, t) for t in range(chunk)) == list(range(chunk))
+    assert sorted(value_pos(head_dim, c) for c in range(head_dim)) == list(range(head_dim))
+    assert sorted(state_pos(c) for c in range(head_dim)) == list(range(head_dim))
+    for ty in range(GRID_SIDE):
+        assert [token_pos(chunk, ty + GRID_SIDE * a) for a in range(row_tiles)] == \
+            list(range(row_tiles * ty, row_tiles * (ty + 1)))
+    for tx in range(GRID_SIDE):
+        assert [value_pos(head_dim, tx + GRID_SIDE * b) for b in range(col_tiles)] == \
+            list(range(col_tiles * tx, col_tiles * (tx + 1)))
+        for g in range(col_tiles // STATE_GROUP):
+            first = STATE_GROUP * GRID_SIDE * g + STATE_GROUP * tx
+            assert [state_pos(tx + GRID_SIDE * (STATE_GROUP * g + e)) for e in range(STATE_GROUP)] == \
+                list(range(first, first + STATE_GROUP))
+
+
+def vector_accesses(head_dim: int, num_planes: int, chunk: int, num_tables: int):
+    """Yields (what, tid, byte address, width in bytes) of every vector access of steps 3-6."""
+    layout = smem_layout(head_dim, num_planes, chunk, num_tables)
+    features = num_tables << num_planes
+    row_tiles, col_tiles = chunk // GRID_SIDE, head_dim // GRID_SIDE
+    phi, gram, x_v, state = (layout[k][0] for k in ("phi", "gram", "x_v", "state"))
+    ps, gs, vs = phi_stride(chunk), gram_stride(chunk), value_stride(head_dim)
+    for tid in range(THREADS):
+        ty, tx = grid(tid)
+        for s in range(features):
+            yield "phi_q", tid, phi + 4 * (s * ps + row_tiles * ty), 4 * row_tiles
+            yield "phi_k", tid, phi + 4 * (s * ps + chunk + row_tiles * tx), 4 * row_tiles
+            for g in range(col_tiles // STATE_GROUP):
+                yield "state", tid, state + 4 * (s * head_dim + STATE_GROUP * GRID_SIDE * g + STATE_GROUP * tx), 16
+        for j in range(chunk):
+            yield "gram", tid, gram + 4 * (j * gs + row_tiles * ty), 4 * row_tiles
+            yield "x_v", tid, x_v + 2 * (j * vs + col_tiles * tx), 2 * col_tiles
+
+
+@pytest.mark.parametrize("head_dim, num_planes, num_tables", list(all_shapes()))
+def test_vector_accesses_are_aligned(head_dim, num_planes, num_tables):
+    chunk = sub_chunk(head_dim, num_planes)
+    widths = set()
+    for what, _, address, width in vector_accesses(head_dim, num_planes, chunk, num_tables):
+        assert address % width == 0, what
+        widths.add((what, width))
+    row_tiles, col_tiles = chunk // GRID_SIDE, head_dim // GRID_SIDE
+    assert widths == {("phi_q", 4 * row_tiles), ("phi_k", 4 * row_tiles), ("state", 16),
+                      ("gram", 4 * row_tiles), ("x_v", 2 * col_tiles)}
+    # Staged Q and K rows go in as 32-bit words.
+    for vector in range(chunk * head_dim // 8):
+        row, col = vector // (head_dim // 8), (vector % (head_dim // 8)) * 8
+        assert (row * (head_dim + 2) + col) * 2 % 4 == 0
+
+
+def wavefronts(lane_accesses: list[tuple[int, int]]) -> int:
+    """Shared-memory wavefronts of one warp instruction, from (byte address, width) per lane.
+
+    A 4-byte access is served for 32 lanes at once, 8-byte for 16 and 16-byte
+    for 8; within such a group a bank serves one 32-bit word per wavefront and
+    lanes reading the same word share it.
+    """
+    width = lane_accesses[0][1]
+    group = WARP * 4 // max(width, 4)
+    total = 0
+    for first in range(0, WARP, group):
+        banks = {}
+        for address, size in lane_accesses[first:first + group]:
+            for word in range(address // 4, (address + size - 1) // 4 + 1):
+                banks.setdefault(word % 32, set()).add(word)
+        total += max(len(words) for words in banks.values())
+    return total
+
+
+@pytest.mark.parametrize("head_dim, num_planes, chunk", v2a_instantiations())
+def test_hot_accesses_are_free_of_bank_conflicts(head_dim, num_planes, chunk):
+    num_tables = MAX_TABLES
+    features = num_tables << num_planes
+    layout = smem_layout(head_dim, num_planes, chunk, num_tables)
+    phi, gram, x_v, state, state_a = (layout[k][0] for k in ("phi", "gram", "x_v", "state", "state_a"))
+    ps, gs, vs = phi_stride(chunk), gram_stride(chunk), value_stride(head_dim)
+    row_tiles, col_tiles = chunk // GRID_SIDE, head_dim // GRID_SIDE
+
+    def conflict_free(per_lane) -> None:
+        for warp in range(THREADS // WARP):
+            lanes = [per_lane(*grid(warp * WARP + lane)) for lane in range(WARP)]
+            groups = WARP // (WARP * 4 // max(lanes[0][1], 4))
+            # One wavefront per lane group, or fewer when lanes share words.
+            assert wavefronts(lanes) <= groups, lanes[:4]
+
+    for s in (0, 1, features - 1):
+        conflict_free(lambda ty, tx: (phi + 4 * (s * ps + row_tiles * ty), 4 * row_tiles))           # G, carry
+        conflict_free(lambda ty, tx: (phi + 4 * (s * ps + chunk + row_tiles * tx), 4 * row_tiles))   # G
+        for g in range(col_tiles // STATE_GROUP):
+            conflict_free(lambda ty, tx: (state + 4 * (s * head_dim + 64 * g + 4 * tx), 16))         # carry
+    for k in range(features // GRID_SIDE):
+        conflict_free(lambda ty, tx: (phi + 4 * ((tx + GRID_SIDE * k) * ps + row_tiles * ty), 4 * row_tiles))  # Den
+        conflict_free(lambda ty, tx: (state_a + 4 * (tx + GRID_SIDE * k), 4))                                   # Den
+    for j in (0, 1, chunk - 1):
+        conflict_free(lambda ty, tx: (gram + 4 * (j * gs + row_tiles * ty), 4 * row_tiles))           # intra
+        conflict_free(lambda ty, tx: (x_v + 2 * (j * vs + col_tiles * tx), 2 * col_tiles))           # intra, update
+        conflict_free(lambda ty, tx: (phi + 4 * ((ty + GRID_SIDE * 0) * ps + chunk + token_pos(chunk, j)), 4))  # update weights
+    for b in range(row_tiles):
+        conflict_free(lambda ty, tx: (gram + 4 * ((tx + GRID_SIDE * b) * gs + row_tiles * ty), 4 * row_tiles))  # G stores
+    # Phi stores: a warp is 32 slots of one (side, table), one feature row per store.
+    for side, warp_slot in itertools.product(range(2), range(chunk // WARP)):
+        lanes = [(phi + 4 * (side * chunk + token_pos(chunk, feature_token(chunk, warp_slot * WARP + lane))), 4)
+                 for lane in range(WARP)]
+        assert wavefronts(lanes) == 1
+        # The staged rows these lanes read (one per lane, odd word stride) hit 32 banks too.
+        tokens = [feature_token(chunk, warp_slot * WARP + lane) for lane in range(WARP)]
+        assert wavefronts([(t * (head_dim + 2) * 2, 4) for t in tokens]) == 1
+
+
+def test_v_scatter_bank_conflicts():
+    """Step 1 writes each loaded V segment as 8 bf16 stores, kColTiles apart."""
+    def per_store(head_dim, chunk):
+        vectors_per_row = head_dim // 8
+        worst = 0
+        for vector0 in range(0, chunk * vectors_per_row, WARP):
+            for e in range(8):
+                lanes = []
+                for lane in range(WARP):
+                    row, col = divmod(vector0 + lane, vectors_per_row)
+                    lanes.append((2 * (row * value_stride(head_dim) + value_pos(head_dim, col * 8) +
+                                       (head_dim // GRID_SIDE) * e), 2))
+                worst = max(worst, wavefronts(lanes))
+        return worst
+    assert per_store(64, 64) == 1 and per_store(64, 32) == 1
+    assert per_store(128, 32) == 4  # unpadded rows, see value_stride in the kernel
 
 
 @pytest.mark.parametrize("head_dim, chunk", [(64, 64), (64, 32), (128, 32)])
@@ -142,13 +360,14 @@ def test_loads_cover_each_vector_once(head_dim, chunk):
 @pytest.mark.parametrize("chunk", [32, 64])
 @pytest.mark.parametrize("num_tables", TABLE_COUNTS)
 def test_feature_pairs_cover_each_side_table_token_once(chunk, num_tables):
+    assert sorted(feature_token(chunk, slot) for slot in range(chunk)) == list(range(chunk))
     pairs_per_side = chunk * num_tables
     owners = {}
     for tid in range(THREADS):
         for pair in range(tid, 2 * pairs_per_side, THREADS):
             key_side = pair >= pairs_per_side
             within = pair - pairs_per_side if key_side else pair
-            table, token = within // chunk, within % chunk
+            table, token = within // chunk, feature_token(chunk, within % chunk)
             key = (key_side, table, token)
             assert key not in owners
             owners[key] = (pair // WARP, pair % WARP)
@@ -182,6 +401,23 @@ def test_micro_tiles_cover_each_element_once_with_half_warp_rows(rows, cols):
         assert len(warps) == 1 and len(halves) == 1
 
 
+@pytest.mark.parametrize("chunk", [32, 64])
+def test_gram_stores_write_each_slot_once(chunk):
+    row_tiles = chunk // GRID_SIDE
+    written = []
+    for tid in range(THREADS):
+        ty, tx = grid(tid)
+        for b in range(row_tiles):
+            j = tx + GRID_SIDE * b
+            # One vector store: G[i][j] for i = ty + 16a at slot kRowTiles * ty + a of row j.
+            for a in range(row_tiles):
+                i = ty + GRID_SIDE * a
+                assert row_tiles * ty + a == token_pos(chunk, i)
+                written.append(j * gram_stride(chunk) + token_pos(chunk, i))
+    expected = {j * gram_stride(chunk) + token_pos(chunk, i) for i in range(chunk) for j in range(chunk)}
+    assert len(written) == len(expected) and set(written) == expected
+
+
 @pytest.mark.parametrize("head_dim, num_planes, num_tables", list(all_shapes()))
 def test_state_update_covers_each_state_element_once(head_dim, num_planes, num_tables):
     features = num_tables << num_planes
@@ -196,10 +432,142 @@ def test_state_update_covers_each_state_element_once(head_dim, num_planes, num_t
             for a in range(update_row_tiles):
                 s = first_row + ty + GRID_SIDE * a
                 if s < features:
-                    written += [(s, tx + GRID_SIDE * b) for b in range(col_tiles)]
-    written += [(tid, head_dim) for tid in range(THREADS) if tid < features]  # A column
+                    written += [(s, state_pos(tx + GRID_SIDE * b)) for b in range(col_tiles)]
+    written += [(tid, head_dim) for tid in range(THREADS) if tid < features]  # A, in its own region
     expected = {(s, c) for s in range(features) for c in range(head_dim + 1)}
     assert len(written) == len(expected) and set(written) == expected
+
+
+def run_sub_chunk(head_dim, num_planes, num_tables, rows_valid, rng):
+    """One sub-chunk of output_pass_kernel at index level, in float64.
+
+    Every region is a flat array filled with NaN, written and read only at the
+    addresses the kernel uses, thread by thread, so a read of a slot nobody
+    wrote shows up as NaN. Returns the inputs and what steps 3-6 produce.
+    """
+    chunk = sub_chunk(head_dim, num_planes)
+    features, corners = num_tables << num_planes, 1 << num_planes
+    row_tiles, col_tiles = chunk // GRID_SIDE, head_dim // GRID_SIDE
+    ps, gs, vs = phi_stride(chunk), gram_stride(chunk), value_stride(head_dim)
+
+    phi_q_in = rng.random((chunk, features))
+    phi_k_in = rng.random((chunk, features))
+    v_in = rng.standard_normal((chunk, head_dim))
+    phi_k_in[rows_valid:] = 0.0
+    v_in[rows_valid:] = 0.0
+    b_in = rng.standard_normal((features, head_dim))
+    a_in = rng.random(features) + 0.5
+
+    phi = np.full(features * ps, np.nan)
+    gram = np.full(chunk * gs, np.nan)
+    inv_den = np.full(chunk, np.nan)
+    x_v = np.full(chunk * vs, np.nan)
+    state = np.full(features * head_dim, np.nan)
+    state_a = np.full(features, np.nan)
+
+    # Prologue and step 1 (V scatter of each 8-element segment).
+    for s in range(features):
+        for c in range(head_dim):
+            state[s * head_dim + state_pos(c)] = b_in[s, c]
+        state_a[s] = a_in[s]
+    for row in range(chunk):
+        for col in range(0, head_dim, 8):
+            for e in range(8):
+                x_v[row * vs + value_pos(head_dim, col) + col_tiles * e] = v_in[row, col + e]
+    # Step 2: pair -> (side, table, token) as compute_features assigns them.
+    pairs_per_side = chunk * num_tables
+    for pair in range(2 * pairs_per_side):
+        key_side = pair >= pairs_per_side
+        within = pair - pairs_per_side if key_side else pair
+        table, token = within // chunk, feature_token(chunk, within % chunk)
+        source = phi_k_in if key_side else phi_q_in
+        for corner in range(corners):
+            s = table * corners + corner
+            phi[s * ps + (chunk if key_side else 0) + token_pos(chunk, token)] = source[token, s]
+
+    def load(array, start, count):
+        return array[start:start + count]
+
+    # Step 3.
+    den_partial = np.zeros((THREADS, row_tiles))
+    for tid in range(THREADS):
+        ty, tx = grid(tid)
+        acc = np.zeros((row_tiles, row_tiles))
+        for s in range(features):
+            acc += np.outer(load(phi, s * ps + row_tiles * ty, row_tiles),
+                            load(phi, s * ps + chunk + row_tiles * tx, row_tiles))
+        for b in range(row_tiles):
+            j = tx + GRID_SIDE * b
+            column = np.array([acc[a, b] if j <= ty + GRID_SIDE * a else 0.0 for a in range(row_tiles)])
+            gram[j * gs + row_tiles * ty: j * gs + row_tiles * (ty + 1)] = column
+            den_partial[tid] += column
+        for s in range(tx, features, GRID_SIDE):
+            den_partial[tid] += load(phi, s * ps + row_tiles * ty, row_tiles) * state_a[s]
+    for ty in range(GRID_SIDE):
+        den = den_partial[ty * GRID_SIDE:(ty + 1) * GRID_SIDE].sum(axis=0)  # the half-warp shuffle
+        for a in range(row_tiles):
+            inv_den[ty + GRID_SIDE * a] = 0.0 if den[a] == 0 else 1.0 / den[a]
+    # Steps 4-5.
+    num = np.full((chunk, head_dim), np.nan)
+    for tid in range(THREADS):
+        ty, tx = grid(tid)
+        acc = np.zeros((row_tiles, col_tiles))
+        for s in range(features):
+            carried = np.concatenate([load(state, s * head_dim + STATE_GROUP * GRID_SIDE * g + STATE_GROUP * tx,
+                                           STATE_GROUP) for g in range(col_tiles // STATE_GROUP)])
+            acc += np.outer(load(phi, s * ps + row_tiles * ty, row_tiles), carried)
+        for j in range(chunk):
+            acc += np.outer(load(gram, j * gs + row_tiles * ty, row_tiles),
+                            load(x_v, j * vs + col_tiles * tx, col_tiles))
+        for a in range(row_tiles):
+            for b in range(col_tiles):
+                num[ty + GRID_SIDE * a, tx + GRID_SIDE * b] = acc[a, b]
+    # Step 6.
+    update_rows = GRID_SIDE // col_tiles
+    new_state = state.copy()
+    for first_row in range(0, features, GRID_SIDE * update_rows):
+        for tid in range(THREADS):
+            ty, tx = grid(tid)
+            rows = [min(first_row + ty + GRID_SIDE * a, features - 1) for a in range(update_rows)]
+            acc = np.zeros((update_rows, col_tiles))
+            for jb in range(row_tiles):
+                for jl in range(GRID_SIDE):
+                    j = GRID_SIDE * jb + jl
+                    weight = np.array([phi[s * ps + chunk + row_tiles * jl + jb] for s in rows])
+                    acc += np.outer(weight, load(x_v, j * vs + col_tiles * tx, col_tiles))
+            for a in range(update_rows):
+                s = first_row + ty + GRID_SIDE * a
+                if s < features:
+                    for g in range(col_tiles // STATE_GROUP):
+                        start = s * head_dim + STATE_GROUP * GRID_SIDE * g + STATE_GROUP * tx
+                        new_state[start:start + STATE_GROUP] += acc[a, STATE_GROUP * g:STATE_GROUP * (g + 1)]
+    new_state_a = state_a.copy()
+    for s in range(features):
+        new_state_a[s] += sum(phi[s * ps + chunk + token_pos(chunk, j)] for j in range(chunk))
+
+    result = {
+        "gram": np.array([[gram[j * gs + token_pos(chunk, i)] for j in range(chunk)] for i in range(chunk)]),
+        "inv_den": inv_den,
+        "num": num,
+        "b": np.array([[new_state[s * head_dim + state_pos(c)] for c in range(head_dim)] for s in range(features)]),
+        "a": new_state_a,
+    }
+    return (phi_q_in, phi_k_in, v_in, b_in, a_in), result
+
+
+@pytest.mark.parametrize("head_dim, num_planes, num_tables, rows_valid",
+                         [(64, 4, 4, 64), (64, 4, 4, 37), (64, 1, 1, 64), (64, 5, 3, 32), (64, 5, 4, 5),
+                          (128, 4, 4, 32), (128, 2, 1, 17), (128, 5, 4, 32)])
+def test_sub_chunk_through_the_layout_matches_the_formulas(head_dim, num_planes, num_tables, rows_valid):
+    (phi_q, phi_k, v, b, a), result = run_sub_chunk(head_dim, num_planes, num_tables, rows_valid,
+                                                    np.random.default_rng(head_dim * 100 + num_planes * 10 + num_tables))
+    gram = np.tril(phi_q @ phi_k.T)
+    den = phi_q @ a + gram.sum(axis=1)
+    np.testing.assert_allclose(result["gram"], gram, rtol=1e-12, atol=0)
+    np.testing.assert_allclose(result["inv_den"], 1.0 / den, rtol=1e-12, atol=0)
+    np.testing.assert_allclose(result["num"], phi_q @ b + gram @ v, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(result["b"], b + phi_k.T @ v, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(result["a"], a + phi_k.sum(axis=0), rtol=1e-12, atol=0)
 
 
 def default_tile_tokens(head_dim: int, num_planes: int, num_tables: int) -> int:
