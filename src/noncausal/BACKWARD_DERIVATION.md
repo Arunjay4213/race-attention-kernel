@@ -225,4 +225,5 @@ The hash uses the forward's dot products and butterflies, one plane at a time; l
 u and the sigmoids go to per-warp shared memory, and every lane builds its φ[r] from there in the forward's plane order.
 The R dot products of length d (y on the query side, dB · v on the key side) are computed as lane partials over each lane's d/32 columns, followed by a reduce-scatter that leaves lane r holding corner r (`corner_reduce_scatter`, R − 1 + 5 − P shuffles).
 Sums over corners (h, Den, gNum) are butterflies over the low P lane bits.
+On the key side h is instead summed once per (table, plane), by lane l·P + t, from the R values φ[r]·dφ[r] staged in shared memory; the sum pairs the corners exactly as the butterfly does, so it has the same bits.
 Every sum has a fixed order (serial per thread, a fixed pairwise tree over tiles, fixed warp order within a CTA, and a fixed one-CTA tree for dβ), and there are no atomics, so the gradients are bitwise reproducible.

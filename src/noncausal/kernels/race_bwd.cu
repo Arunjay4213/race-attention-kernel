@@ -297,8 +297,11 @@ __device__ __forceinline__ float slot_tree_sum(ValueFn&& value) {
     if constexpr (kCount == 1) {
         return value(kFirst);
     } else {
-        return __fadd_rn(slot_tree_sum<kCount / 2, kFirst>(value),
-                         slot_tree_sum<kCount / 2, kFirst + kCount / 2>(value));
+        // Two statements: `value` may load as it goes and relies on the slot
+        // order, and the order of two call arguments is unspecified.
+        const float low = slot_tree_sum<kCount / 2, kFirst>(value);
+        const float high = slot_tree_sum<kCount / 2, kFirst + kCount / 2>(value);
+        return __fadd_rn(low, high);
     }
 }
 
