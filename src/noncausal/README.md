@@ -61,7 +61,9 @@ The binding's functions are not differentiable; `ops.race_attention` is.
    Warps stage 16 tokens at a time (φ and v in double-buffered shared memory), then each thread folds the stage into the (r, c) slots of B it owns in registers.
 2. `tree_reduce_pass_kernel`: sums the per-tile partials in place, 8 tiles per launch with a fixed pairwise tree, ⌈log₈(tiles)⌉ launches.
    The order depends only on N, so results are bitwise reproducible.
-3. `query_kernel`: grid (⌈N/1024⌉, B·H); loads the final A, B and all planes into dynamic shared memory (up to 80 KB, opted in above 48 KB), one warp per query token, one reciprocal per token, bf16 store.
+3. `query_kernel`: grid (⌈N/tile⌉, B·H); loads the final A, B and all planes into dynamic shared memory (up to 83 KB, opted in above 48 KB), one warp per pair of query tokens (token, token + 8) so each bucket row load serves both, one reciprocal per token, bf16 store.
+   `race_query` picks the largest tile in {1024, 512, 256} that still gives every resident CTA slot of the GPU a CTA (1024 at large N), and caches the slot count per (device, L).
+   The output is bitwise the same for every tile; `forward(..., query_tile_tokens=)` forces one for tests.
 
 Hashing a token (kernels 1 and 3): each projection is a warp-wide dot product that every lane receives bitwise identical.
 Lane j keeps the projection of one (token, table, plane) and evaluates tanh and the sigmoid pair for it, so each runs once per plane instead of in all 32 lanes; the pairs are then shuffled to the corner lanes, and lane r multiplies the P factors of corner r in plane order.
@@ -169,7 +171,7 @@ Without that bound the round trip exceeds the backward tolerance by up to 7.2× 
 - `stage_tokens` / `accumulate_stage` in `race_internal.cuh`: the double-buffer barrier invariant and the masking of tail tokens.
 - `query_kernel`: the dynamic shared-memory layout (`QuerySmem`) and the `cudaFuncSetAttribute` opt-in.
 - The alignment assumptions of the vector loads: bf16 rows need 8-byte alignment, which the binding checks.
-- Performance, not correctness: the query kernel's 80 KB of shared memory at P = 5, L = 4 allows only one CTA per SM on sm_89 (L40S), and `bucket_build_kernel<128, 5>` sits at 60 registers.
+- Performance, not correctness: the query kernel's 83 KB of shared memory at P = 5, L = 4 allows only one CTA per SM on sm_89 (L40S), and `bucket_build_kernel<128, 5>` sits at 60 registers.
 
 For the backward:
 

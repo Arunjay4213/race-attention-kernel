@@ -224,6 +224,61 @@ def test_rejects_invalid_inputs(race, tensor_cores):
             pytest.fail(f"accepted {label}")
 
 
+QUERY_TILES = [32, 128, 256, 512, 1024]
+# 33, 41 and 49 are tile + 1, tile + 8 + 1 and tile + 16 + 1 at tile 32, so the
+# last warp pair of the fp32 query kernel has no second token.
+QUERY_LAUNCH_SEQ_LENS = [1, 31, 33, 41, 49, 1023, 1025, 2**11 + 7, 2**14, 2**15 + 513]
+QUERY_LAUNCH_SHAPES = [  # (batch, heads, head_dim, L, P)
+    (1, 1, 128, 2, 2),
+    (1, 1, 128, 4, 4),
+    (2, 3, 64, 3, 5),
+]
+
+
+@pytest.mark.parametrize("seq_len", QUERY_LAUNCH_SEQ_LENS)
+@pytest.mark.parametrize("shape", QUERY_LAUNCH_SHAPES)
+def test_query_launch_shape_is_bitwise_invisible(race, tensor_cores, seq_len, shape):
+    # A token's output depends only on its own query row and the reduced
+    # totals, so every tile must give the same bits.
+    batch, heads, head_dim, num_tables, num_planes = shape
+    q, k, v, W = make_bf16_inputs(case_seed(seq_len, *shape), batch, heads, seq_len, head_dim,
+                                  num_tables, num_planes, device="cuda")
+    beta = torch.tensor(BETA, device="cuda")
+
+    def run(tile_tokens: int) -> torch.Tensor:
+        return race.forward(q, k, v, W, beta, tensor_cores=tensor_cores,
+                            query_tile_tokens=tile_tokens)
+
+    expected = run(1024)
+    assert torch.equal(run(0), expected)
+    for tile_tokens in QUERY_TILES:
+        assert torch.equal(run(tile_tokens), expected), tile_tokens
+
+
+@pytest.mark.parametrize("tile_tokens", [32, 256])
+@pytest.mark.parametrize("seq_len_past_tile", [1, 9, 17])
+def test_query_pair_tails_match_reference(race, tile_tokens, seq_len_past_tile):
+    # fp32 query kernel: a warp handles (token, token + 8) together, and a
+    # last pair past the tile end runs alone. Covers N = 1, tile + 1,
+    # tile + 8 + 1 and tile + 16 + 1.
+    for seq_len in (1, tile_tokens + seq_len_past_tile):
+        q, k, v, W = make_bf16_inputs(case_seed(seq_len, tile_tokens), 1, 2, seq_len, 128, 3, 3,
+                                      device="cuda")
+        out = race.forward(q, k, v, W, torch.tensor(BETA, device="cuda"),
+                           query_tile_tokens=tile_tokens)
+        check_output(race, out, q, k, v, W, BETA, False)
+
+
+def test_rejects_invalid_query_launch(race, tensor_cores):
+    q, k, v, W = make_bf16_inputs(10, 1, 1, 64, 64, 2, 2, device="cuda")
+    beta = torch.tensor(1.0)
+    for tile_tokens in (16, 48, 2048, -32):
+        with pytest.raises(RuntimeError, match="query_tile_tokens"):
+            race.forward(q, k, v, W, beta, tensor_cores=tensor_cores,
+                         query_tile_tokens=tile_tokens)
+            pytest.fail(f"accepted tile {tile_tokens}")
+
+
 def offset_view(t: torch.Tensor, offset_elements: int) -> torch.Tensor:
     """A contiguous copy of t whose data starts offset_elements into a fresh allocation."""
     storage = torch.empty(t.numel() + offset_elements, dtype=t.dtype, device=t.device)

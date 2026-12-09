@@ -144,8 +144,16 @@ The kernels in `src/noncausal/kernels/` follow this design with these difference
 - Lane r computes φ[r] directly as a P-term product (lanes in parallel) instead of one thread building all R values with a product tree.
   The projections are warp-wide dot products that every lane receives; lane j then evaluates tanh and the sigmoid pair of plane j once per token, and the pairs are shuffled to the corner lanes.
   The query kernel gives lane l·P + t to plane t of table l (at most 20 lanes), and the bucket build gives lane i·P + t to plane t of the warp's i-th staged token (at most 10 lanes).
-- The query kernel uses grid (⌈N/1024⌉, B·H) with one warp per query token.
-  It loads the final A, B and all planes into dynamic shared memory (up to 80 KB, opted in above 48 KB).
+- The query kernel uses grid (⌈N/tile⌉, B·H) with 256 threads per CTA.
+  Each warp handles two query tokens per step, token and token + 8: it hashes both into its own two phi slots, then reads each bucket row once for both and phi four corners at a time.
+  Each token's numerator is still the same fmaf sequence in (table, corner) order, so the output does not change; a last pair whose second token is past the tile runs alone.
+  On the L4 this made the fp32 forward 12-16% faster at P = 4, L = 4 and 1-6% faster at P = 2, L = 2.
+  It loads the final A, B and all planes into dynamic shared memory (up to 83 KB, opted in above 48 KB).
+  The host picks the largest tile in {1024, 512, 256} whose grid still gives every resident CTA slot of the GPU (SMs × CTAs per SM) a CTA, else 256, and caches the slot count per (device, L).
+  Large N keeps 1024; small N or few heads get smaller tiles so the whole GPU works on the query pass (on the L4 at P = 2, L = 2: 19% faster at N = 2¹⁴, 7% at 2¹⁵).
+  A 512-thread block was tried and dropped: at P = 4, L = 4, d = 128 shared memory still allows only 2 CTAs per SM, and it was 7-8% slower on the L4.
+  The tensor-core query pass always uses tile 1024, because tile 512 was slower there even at N = 2¹⁴.
+  The output does not depend on the tile: a token's result depends only on its own query row and the reduced totals.
 - The workspace is one fp32 buffer of shape [tiles, B·H, L, R·(d+1)], tiles = ⌈N/2048⌉.
   In each slice, B[r][c] is at r·d + c and A[r] is at R·d + r.
   Example: N = 2²⁰, B·H = 4, L = 4, P = 4, d = 128 gives 512 · 4 · 4 · 2064 floats ≈ 68 MB.

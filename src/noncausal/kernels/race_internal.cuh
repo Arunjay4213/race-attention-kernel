@@ -17,7 +17,10 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <array>
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <type_traits>
 
 #include "race_common.cuh"
@@ -73,6 +76,65 @@ struct BuildOwnership {
 __host__ __device__ constexpr int round_up4(int n) { return (n + 3) & ~3; }
 
 inline int ceil_div(int a, int b) { return (a + b - 1) / b; }
+
+// Query pass launch shape. The query kernels take their tile size as an
+// argument; kQueryTileTokens is the largest tile, and the backward always
+// uses it. Output never depends on the shape: a token's result depends only
+// on its own query row and the reduced totals.
+constexpr int kMinQueryTileTokens = 32;
+
+inline bool is_valid_query_launch(const QueryLaunch& launch) {
+    const int tile = launch.tile_tokens;
+    return tile == 0 || (tile >= kMinQueryTileTokens && tile <= kQueryTileTokens &&
+                         (tile & (tile - 1)) == 0);
+}
+
+// Largest tile in {1024, 512, 256} whose grid still gives every resident CTA
+// slot of the GPU (SMs * CTAs per SM) a CTA, else 256. Large N keeps 1024.
+inline int fit_query_tile(const ForwardShape& shape, int slots) {
+    for (int tile = kQueryTileTokens; tile > 256; tile /= 2) {
+        const int64_t ctas =
+            static_cast<int64_t>(ceil_div(shape.seq_len, tile)) * shape.batch_heads;
+        if (ctas >= slots) return tile;
+    }
+    return 256;
+}
+
+// Resident CTAs per SM of `kernel` times the SM count of `device`.
+template <typename Kernel>
+cudaError_t resident_slots(Kernel kernel, int device, int threads, size_t smem_bytes,
+                           int& slots) {
+    int ctas_per_sm = 0;
+    cudaError_t err =
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas_per_sm, kernel, threads, smem_bytes);
+    if (err != cudaSuccess) return err;
+    int sms = 0;
+    err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+    slots = ctas_per_sm * sms;
+    return err;
+}
+
+// One positive int per (device, key), so that the launchers query occupancy
+// once per device instead of on every call. Lock-free: two threads that miss
+// at once both compute the same value. Devices past the table are not cached.
+template <int kKeys>
+class PerDeviceCache {
+  public:
+    template <typename Fn>
+    cudaError_t get(int device, int key, int& value, Fn&& compute) {
+        if (device < 0 || device >= kCachedDevices) return compute(value);
+        std::atomic<int>& entry = entries_[device * kKeys + key];
+        value = entry.load(std::memory_order_relaxed);
+        if (value > 0) return cudaSuccess;
+        const cudaError_t err = compute(value);
+        if (err == cudaSuccess && value > 0) entry.store(value, std::memory_order_relaxed);
+        return err;
+    }
+
+  private:
+    static constexpr int kCachedDevices = 16;
+    std::array<std::atomic<int>, kCachedDevices * kKeys> entries_{};
+};
 
 // Offset of the (tile, bh, table) slice inside the workspace.
 __host__ __device__ inline size_t workspace_slice_offset(int tile, int bh, int table,

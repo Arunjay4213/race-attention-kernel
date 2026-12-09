@@ -37,14 +37,15 @@ cudaError_t race_bucket_build_tc(const __nv_bfloat16* k, const __nv_bfloat16* v,
                                  const ForwardShape& shape, cudaStream_t stream);
 
 // Same contract as race_query: reads the reduced totals from workspace tile 0.
+// The automatic tile is always kQueryTileTokens.
 cudaError_t race_query_tc(const __nv_bfloat16* q, const float* planes, const float* beta,
                           const float* workspace, __nv_bfloat16* out, const ForwardShape& shape,
-                          cudaStream_t stream);
+                          cudaStream_t stream, const QueryLaunch& launch = {});
 
 // race_bucket_build_tc, race_bucket_reduce and race_query_tc in order.
 cudaError_t race_forward_tc(const __nv_bfloat16* q, const __nv_bfloat16* k,
                             const __nv_bfloat16* v, const float* planes, const float* beta,
                             float* workspace, __nv_bfloat16* out, const ForwardShape& shape,
-                            cudaStream_t stream);
+                            cudaStream_t stream, const QueryLaunch& launch = {});
 
 }  // namespace race
