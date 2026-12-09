@@ -109,7 +109,7 @@ The plan's DV_SPLIT fallback for that case is not implemented.
 | `tile_scan_kernel` | 47 | 47 | 47 | 0 |
 | `output_pass_kernel<64, 1..4, 64>` | 75-78 | 75-78 | 78-80 | 0 |
 | `output_pass_kernel<64, 5, 32>` | 78 | 78 | 79 | 0 |
-| `output_pass_kernel<128, 1..5, 32>` | 77-80 | 77-80 | 77-80 | 0 |
+| `output_pass_kernel<128, 1..5, 32>` | 76-80 | 76-80 | 77-80 | 0 |
 
 K3 uses `__launch_bounds__(256, 3)` (at most 80 registers).
 A 64-register cap would spill in several instantiations and would not add a resident CTA, because at the benchmarked shapes shared memory already limits K3 to 1 CTA per SM on L40S and 2 on A100 and H100.

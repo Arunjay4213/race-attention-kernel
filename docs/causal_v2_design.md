@@ -945,6 +945,9 @@ v2a follows this design with these differences (the reasons are in the header of
   Each step of G, the carry and the intra product then reads one vector per operand instead of one float per value (8 loads per step become 2 at config A).
   Row strides of Φ and G are C/16 words mod 32, so lanes that walk rows (the Den terms, the A update, the G stores) still spread over the banks.
   Config A needs 79.0 KiB (was 77.75), d = 128, P = 4, L = 4 stays at 81.0 KiB, and config B needs 131.75 KiB; the slots, strides and the bank analysis are in the comment above `OutputSmemLayout` in `src/causal_v2/kernels/race_causal_fwd.cu`.
+- **G is not computed dense** (section 6.2 planned dense G masked on write).
+  Thread (ty, tx) holds G[ty + 16a][tx + 16b]; for b > a the column is past the row for every thread, so those products are skipped and stored as 0, leaving 10 of 16 FMAs per feature at C = 64 and 3 of 4 at C = 32.
+  The result is bit-identical: the skipped entries were always masked to 0, and adding +0 to Den changes nothing.
 - **The workspace keeps the non-causal layout**, fp32 [tiles, B·H, L, R·(d+1)], where in each slice B[r][c] is at r·d + c and A[r] at R·d + r, instead of the split ws_B and ws_A of section 4.
   The size is the same: at T = 2²¹, B·H = 8, config A with T_blk = 2048 it is 1024 · 8 · 4 · 1040 floats = 130 MiB.
 - **K1 is not the non-causal K1 binary unchanged** (section 4).

@@ -548,6 +548,9 @@ __device__ __forceinline__ void compute_features(const bf16* x_q, const bf16* x_
 // masked G entries and the terms s = tx, tx + 16, ... of Phi_Q[i] . A; a
 // xor-shuffle over the half-warp then gives every lane the same Den_i.
 // Per feature s the thread's query and key values are one load each.
+// acc[a][b] with b > a is not computed: its column j = tx + 16b is past its
+// row i = ty + 16a for every thread, so the mask would select 0 anyway, and
+// den[a] (a sum of non-negative terms from +0) is unchanged by adding +0.
 // Den == 0 (only after fp32 underflow) yields an output row of 0.
 template <int D, int P, int C>
 __device__ __forceinline__ void gram_and_denominator(const float* phi_q, const float* phi_k,
@@ -572,11 +575,12 @@ __device__ __forceinline__ void gram_and_denominator(const float* phi_q, const f
 #pragma unroll
         for (int a = 0; a < kRowTiles; ++a) {
 #pragma unroll
-            for (int b = 0; b < kRowTiles; ++b) acc[a][b] = fmaf(query[a], key[b], acc[a][b]);
+            for (int b = 0; b <= a; ++b) acc[a][b] = fmaf(query[a], key[b], acc[a][b]);
         }
     }
 
     // G row j = tx + 16b holds the thread's rows i = ty + 16a in one vector.
+    // Only the diagonal tiles (b == a) need the mask; b < a gives j < i.
     float den[kRowTiles];
 #pragma unroll
     for (int a = 0; a < kRowTiles; ++a) den[a] = 0.0f;
@@ -587,8 +591,12 @@ __device__ __forceinline__ void gram_and_denominator(const float* phi_q, const f
 #pragma unroll
         for (int a = 0; a < kRowTiles; ++a) {
             const int i = ty + kGridSide * a;
-            column[a] = j <= i ? acc[a][b] : 0.0f;
-            den[a] += column[a];
+            if (b > a) {
+                column[a] = 0.0f;
+            } else {
+                column[a] = b < a || j <= i ? acc[a][b] : 0.0f;
+                den[a] += column[a];
+            }
         }
         store_f32_vec(gram + j * Traits::kGramStride + kRowTiles * ty, column);
     }

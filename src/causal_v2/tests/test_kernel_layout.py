@@ -418,6 +418,21 @@ def test_gram_stores_write_each_slot_once(chunk):
     assert len(written) == len(expected) and set(written) == expected
 
 
+@pytest.mark.parametrize("chunk", [32, 64])
+def test_gram_tiles_above_the_diagonal_are_always_masked(chunk):
+    # gram_and_denominator skips acc[a][b] for b > a and the mask for b < a.
+    row_tiles = chunk // GRID_SIDE
+    for ty, tx in itertools.product(range(GRID_SIDE), repeat=2):
+        for a, b in itertools.product(range(row_tiles), repeat=2):
+            i, j = ty + GRID_SIDE * a, tx + GRID_SIDE * b
+            if b > a:
+                assert j > i
+            if b < a:
+                assert j < i
+    # FMAs per feature: 10 of 16 at C = 64, 3 of 4 at C = 32.
+    assert row_tiles * (row_tiles + 1) // 2 == {64: 10, 32: 3}[chunk]
+
+
 @pytest.mark.parametrize("head_dim, num_planes, num_tables", list(all_shapes()))
 def test_state_update_covers_each_state_element_once(head_dim, num_planes, num_tables):
     features = num_tables << num_planes
@@ -496,9 +511,11 @@ def run_sub_chunk(head_dim, num_planes, num_tables, rows_valid, rng):
         for s in range(features):
             acc += np.outer(load(phi, s * ps + row_tiles * ty, row_tiles),
                             load(phi, s * ps + chunk + row_tiles * tx, row_tiles))
+        acc[np.triu_indices(row_tiles, 1)] = np.nan  # b > a is not computed
         for b in range(row_tiles):
             j = tx + GRID_SIDE * b
-            column = np.array([acc[a, b] if j <= ty + GRID_SIDE * a else 0.0 for a in range(row_tiles)])
+            column = np.array([0.0 if b > a else acc[a, b] if b < a or j <= ty + GRID_SIDE * a else 0.0
+                               for a in range(row_tiles)])
             gram[j * gs + row_tiles * ty: j * gs + row_tiles * (ty + 1)] = column
             den_partial[tid] += column
         for s in range(tx, features, GRID_SIDE):
