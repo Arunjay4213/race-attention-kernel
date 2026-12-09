@@ -144,34 +144,36 @@ def test_corner_allreduce_sums_one_copy(num_planes):
 # ---------------------------------------------------------------------------
 
 
-def token_scratch_floats(num_planes: int, num_tables: int, with_corner_grads: bool) -> list[int]:
-    """Region sizes of TokenScratch in order: probs, hash, grad_z, corner_grads."""
+def token_scratch_fields(num_planes: int, with_corner_grads: bool) -> list[tuple[int, int]]:
+    """(size, floats used) of each field of one table's TokenScratch block, in
+    order: probs, hash, grad_z, corner_grads."""
     corners = 1 << num_planes
-    sizes = [
-        round_up4(num_tables * corners),
-        round_up4(num_tables * 3 * num_planes),
-        round_up4(num_tables * num_planes),
-    ]
-    if with_corner_grads:
-        sizes.append(round_up4(num_tables * corners))
-    return sizes
+    used = [corners, 3 * num_planes, num_planes] + ([corners] if with_corner_grads else [])
+    return [(round_up4(n), n) for n in used]
 
 
 def totals_smem_regions(head_dim, num_planes, num_tables, with_corner_grads):
-    """(offset, length) in floats of each TotalsSmem region, then each warp's scratch."""
+    """(offset, length) in floats of each TotalsSmem region, then of each field
+    of each warp's per-table scratch blocks (length = floats used), and the
+    launcher's total in floats."""
     corners = 1 << num_planes
     buckets = (0, num_tables * corners * head_dim)
     mass = (buckets[1], num_tables * corners)
     planes = (mass[0] + round_up4(mass[1]), num_tables * num_planes * head_dim)
     scratch_begin = planes[0] + planes[1]
-    stride = sum(token_scratch_floats(num_planes, num_tables, with_corner_grads))
+    fields = token_scratch_fields(num_planes, with_corner_grads)
+    table_floats = sum(size for size, _ in fields)
+    stride = num_tables * table_floats
     regions = [buckets, mass, planes]
     for warp in range(WARPS):
-        offset = scratch_begin + warp * stride
-        for size in token_scratch_floats(num_planes, num_tables, with_corner_grads):
-            regions.append((offset, size))
-            offset += size
-    return regions
+        for table in range(num_tables):
+            offset = scratch_begin + warp * stride + table * table_floats
+            for size, used in fields:
+                regions.append((offset, used))
+                offset += size
+    # TotalsSmem::total_floats(num_tables, TokenScratch::stride(num_tables))
+    launcher_floats = scratch_begin + WARPS * stride
+    return regions, launcher_floats
 
 
 @pytest.mark.parametrize("with_corner_grads", [True, False])
@@ -179,13 +181,20 @@ def totals_smem_regions(head_dim, num_planes, num_tables, with_corner_grads):
 @pytest.mark.parametrize("num_planes", PLANE_COUNTS)
 @pytest.mark.parametrize("num_tables", [1, 2, 3, 4])
 def test_per_token_kernel_smem_layout(head_dim, num_planes, num_tables, with_corner_grads):
-    regions = totals_smem_regions(head_dim, num_planes, num_tables, with_corner_grads)
+    regions, launcher_floats = totals_smem_regions(head_dim, num_planes, num_tables,
+                                                   with_corner_grads)
+    # Regions in address order, so this also keeps the per-table blocks and
+    # the warps' scratch apart.
     for (offset, length), (next_offset, _) in zip(regions[:-1], regions[1:], strict=True):
         assert offset + length <= next_offset
     for offset, _ in regions:
         assert offset % 4 == 0
+    fields = token_scratch_fields(num_planes, with_corner_grads)
+    assert regions[-1][0] + fields[-1][0] == launcher_floats
     static_bytes = 4 * WARPS  # warp_beta_s
-    total_bytes = 4 * (regions[-1][0] + regions[-1][1]) + static_bytes
+    total_bytes = 4 * launcher_floats + static_bytes
+    # Every supported shape fit the smallest opt-in limit with the earlier
+    # field-major scratch, and still does.
     assert total_bytes <= SM89_MAX_DYNAMIC_SMEM_BYTES
 
 

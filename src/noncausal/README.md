@@ -96,7 +96,7 @@ Double backward raises (`once_differentiable`).
 
 The backward is five launches on one stream (`race_backward` in `kernels/race_bwd.h`):
 
-1. `query_grad_kernel`: grid (⌈N/1024⌉, B·H), one warp per query token, A, B and the planes in dynamic shared memory (up to 85 KB, opted in above 48 KB).
+1. `query_grad_kernel`: grid (⌈N/1024⌉, B·H), one warp per query token, A, B and the planes in dynamic shared memory (up to 85.5 KB, opted in above 48 KB).
    Three passes over the tables per token: hash, then y = B · dO with Den and g · Num, then dφ, the chain rule through φ and tanh, and dq.
    Writes dq, a per-token pair (1/Den, dDen), and one β partial per CTA.
 2. `bucket_build_kernel<D, P, true>`: the forward's bucket build over (q, dO) with the per-token pair as weights, giving per-tile dB and dA.
