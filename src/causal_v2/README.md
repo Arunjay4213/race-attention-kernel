@@ -7,7 +7,7 @@ Status: validated on an NVIDIA A10G (sm_86, 99 KB opt-in shared memory) with tor
 All tests in `tests/` pass there for both variants (1681 passed, 38 skipped: the 18 d = 128, P = 5, L = 4 cases of each variant need 131-132 KiB of shared memory, and the two 2³¹-element tests are opt-in), and compute-sanitizer memcheck, racecheck, synccheck and initcheck report no errors on `infra/sanitize_cases.py`.
 The kernels compile with nvcc 12.8 for sm_80, sm_86, sm_89 and sm_90 with no spills.
 v2a measurements are in `benchmarks/a10g_first_run.md` and `benchmarks/a100_first_run.md`; the v2b measurements are in the v2b section below.
-The backward was added later and validated on an NVIDIA L4 (sm_89, 99 KB opt-in shared memory) with torch 2.11 and CUDA 12.8: its GPU tests pass there (118 passed), the forward suite still passes (1891 passed, 38 skipped), the forward outputs are bitwise unchanged, and compute-sanitizer reports no errors on the backward kernels; forward + backward timings against the authors' kernels are in `benchmarks/l4_causal_backward.md`.
+The backward was added later and validated on an NVIDIA L4 (sm_89, 99 KB opt-in shared memory) with torch 2.11 and CUDA 12.8: its GPU tests pass there (121 passed), the forward suite still passes (1891 passed, 38 skipped), the forward outputs are bitwise unchanged, and compute-sanitizer reports no errors on the backward kernels; forward + backward timings against the authors' kernels are in `benchmarks/l4_causal_backward.md`.
 
 ## Math
 
@@ -134,6 +134,7 @@ Config A (d = 64, P = 4, L = 4) needs 73.9 KiB and the authors' training shape (
 Backward tolerance (derived in `tests/causal_numerics.py`, "Gradients"): |G − G_ref| ≤ 2⁻⁸|G_ref| + 5·10⁻⁵·max(1, β)·S_G for dq, dk, dv and |dβ − dβ_ref| ≤ 10⁻⁶·max(1, β)·S_β, the non-causal backward's form, where S_G is the per-head scale of the fp32 error (the gradient with respect to u pushed through W for dq and dk, max|dv| for dv).
 The fp32 emulation of the kernels' decomposition uses at most 2.4% of the absolute term on CPU.
 On the L4, over test_backward_cuda.py's grid (441 cases with T > 1, d ∈ {64, 128}, seven (P, L) pairs including (3, 3), β ∈ {1/√d, 1, 2}), the largest errors relative to the largest reference entry were 3.6·10⁻³ (dq), 3.7·10⁻³ (dk), 3.8·10⁻³ (dv), all below bf16's 2⁻⁸ = 3.9·10⁻³, and 1.8·10⁻³ for dβ (which cancels heavily); the largest fractions of the tolerance used were 0.92, 0.93, 0.97 and 0.06, the rounding term dominating as for the non-causal backward.
+At T = 65536 (d = 64, P = 4, L = 4 and d = 128, P = 3, L = 3) and T = 262144 (d = 64, P = 4, L = 4), with the default tile and with 1024 to 4096 tiles of one sub-chunk each, every gradient is still inside the same tolerance (`test_long_sequences`), and the error does not grow with T: from T = 1024 to 262144 the largest dv error stays at 0.84-0.93 of the bound and dq and dk at 0.12-0.81.
 
 Not done: a tensor-core (v2b) backward.
 `tensor_cores=True` in the wrapper runs the v2b forward with the v2a backward.

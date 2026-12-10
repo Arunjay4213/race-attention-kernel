@@ -74,8 +74,9 @@ def kernel_backward(race, q, k, v, W, beta: float, grad_o, tile_tokens: int = 0)
     return out, race.backward(grad_o, q, k, v, W, beta_t, workspace, tile), tile
 
 
-def check_against_reference(got, q, k, v, W, beta: float, grad_o) -> dict[str, float]:
-    (dq, dk, dv, dbeta), scales = reference_backward(grad_o, q, k, v, W, beta)
+def check_against_reference(got, q, k, v, W, beta: float, grad_o, reference=None) -> dict[str, float]:
+    """Asserts got is within tolerance; reference: a precomputed reference_backward result."""
+    (dq, dk, dv, dbeta), scales = reference or reference_backward(grad_o, q, k, v, W, beta)
     used = {}
     for name, out, ref, scale in zip(("dq", "dk", "dv"), got[:3], (dq, dk, dv), scales[:3], strict=True):
         used[name] = assert_grad_close(out, ref, scale, beta, name)
@@ -127,6 +128,34 @@ def test_forced_tile_lengths(race, head_dim, num_planes, num_tables, seq_len):
         _, got, tile = kernel_backward(race, q, k, v, W, beta, grad_o, tile_tokens)
         assert tile == tile_tokens
         check_against_reference(got, q, k, v, W, beta, grad_o)
+
+
+# Long sequences: many tiles per stream, so the saved prefixes (K2), the
+# reverse scan (B2) and the fp32 states carried across tiles are all exercised
+# far past the lengths of the grid above. The default tile length (128 to 256 tiles
+# here) and the shortest valid tile, one forward sub-chunk (1024 to 4096
+# tiles), are both checked against the full fp64 reference (blocked, every
+# token compared) with the same tolerance as every other test.
+LONG_CASES = [
+    (64, 4, 4, 65536, 2),
+    (128, 3, 3, 65536, 2),
+    (64, 4, 4, 262144, 1),
+]
+
+
+@pytest.mark.parametrize("head_dim, num_planes, num_tables, seq_len, heads", LONG_CASES)
+def test_long_sequences(race, head_dim, num_planes, num_tables, seq_len, heads):
+    skip_unless_fits(race, head_dim, num_planes, num_tables)
+    chunk = race.sub_chunk_tokens(head_dim, num_planes)
+    for beta in (1.0 / math.sqrt(head_dim), 1.0):
+        q, k, v, W, grad_o = make_case(case_seed("long", head_dim, num_planes, seq_len, beta), 1, heads,
+                                       seq_len, head_dim, num_tables, num_planes)
+        reference = reference_backward(grad_o, q, k, v, W, beta)
+        for tile_tokens in (0, chunk):
+            _, got, tile = kernel_backward(race, q, k, v, W, beta, grad_o, tile_tokens)
+            used = check_against_reference(got, q, k, v, W, beta, grad_o, reference)
+            print(f"T = {seq_len}, beta = {beta:.3f}, tile = {tile} ({-(-seq_len // tile)} tiles): "
+                  f"fraction of the bound {used}")
 
 
 def test_forward_train_output_is_the_forward_output(race):

@@ -1,5 +1,7 @@
 # RACE attention: our kernels vs the authors' repo today (L4, 2026-12-09)
 
+Update: our causal backward now exists; for the backward and the forward + backward comparison see `benchmarks/l4_causal_backward.md` (the body below is the record as of its date).
+
 OURS: github.com/Arunjay4213/race-attention-kernel, branch `optimize-2026-12` at 5bb2298 (PR #1, not merged).
 UPSTREAM: github.com/sahiljoshi515/RACE_Attention, `main` at 8721998 (includes PR #4, the CUDA kernels, merged 2026-06-24).
 GPU: thyroaid-gpu, one NVIDIA L4 (sm_89, 24 GB), torch 2.11.0+cu128, nvcc 12.8, nothing else on the GPU.
