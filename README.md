@@ -11,6 +11,13 @@ This repository holds the measurement and analysis work behind a fused kernel th
 
 ## Findings
 
+> **Update, 2026-12-09.** The findings below describe the authors' repository at commit `b24a3d0`, and several no longer hold.
+> Their PR #4 (merged 2026-06-24) added real CUDA kernels: a chunked causal forward (`race_fused_fwd`) and a backward that rebuilds the prefix sums by a forward scan.
+> They are built by `kernels/gpu/race_cuda_build.py`, wrapped as `RaceCausalFn` in `scaling/race_causal_cuda.py`, used by their nanochat model, and tested by `scaling/test_kernels.py`.
+> The CPU extension builds now too.
+> `misc/race.py` still runs the `cumsum` path described below.
+> The comparison with their current kernels is in [Compared with the authors' current kernels](#compared-with-the-authors-current-kernels).
+
 I traced the reference implementation, [sahiljoshi515/RACE_Attention](https://github.com/sahiljoshi515/RACE_Attention), at commit `b24a3d0`, to find out what the existing kernels cover before writing a new one.
 The full walkthrough with citations is in [`analysis/hot-path.md`](analysis/hot-path.md), and the short version follows.
 
@@ -52,6 +59,32 @@ The unused `race_fused_fwd_cuda` at `kernels/gpu/forward_kernel.cu:19-62` alread
 
 All of this applies only to the causal path.
 The non-causal variants used for classification and vision reduce over the full sequence in one step (`scaling/benchmark_time.py:155-162`) and are already memory-light.
+
+## Compared with the authors' current kernels
+
+Measured on one NVIDIA L4 on 2026-12-09, against `sahiljoshi515/RACE_Attention` at `8721998`.
+Their build script compiles for sm_90 only, so I built the same sources with the same flags for sm_89.
+Full method, tables and scripts: [`benchmarks/l4_vs_upstream.md`](benchmarks/l4_vs_upstream.md).
+
+Causal forward, d_k = 64, B·H = 8, P = 4, L = 4, time in ms:
+
+| T | this repo, tensor cores (v2b) | this repo, fp32 cores (v2a) | theirs: soft hash + `race_fused_fwd` | theirs / v2b |
+|---|---|---|---|---|
+| 2^12 | 0.156 | 0.315 | 1.73 | 11x |
+| 2^16 | 2.16 | 6.03 | 33.2 | 15x |
+| 2^18 | 7.99 | 22.1 | 188 | 24x |
+| 2^20 | 31.8 | 89.3 | 1408 | 44x |
+| 2^21 | 63.5 | 186 | out of memory | - |
+
+Three things limit what this comparison says:
+
+- **The two compute different normalizations.**
+  Their code divides each bucket by its own running sum plus 1e-6 (`forward_kernel.cu:97`, and `misc/race.py:110`).
+  This repository follows the paper's Algorithm 1 and normalizes once over all buckets.
+  Their output is about L = 4 times ours; after that factor the two differ by 0.2% RMS at their β = 1/√d, 15% at β = 1 and 48% at β = 8.
+  So a model trained with one cannot run on the other, and the speed table compares each repository's causal forward, not one function.
+- **Precision differs.** Theirs reads and writes fp32; this repository reads bf16 and writes bf16, about 1.5e-3 relative error against an fp64 reference, against their 3e-7. Part of the speed comes from reading half the bytes. Their model casts the result back to bf16 (`chat/nanochat/gpt.py:142`).
+- **This repository has no causal backward.** `src/causal_v2` is forward only; theirs trains end to end.
 
 ## Baseline results
 

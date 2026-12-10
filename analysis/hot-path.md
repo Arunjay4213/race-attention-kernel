@@ -6,7 +6,11 @@ The question I set out to answer was simple.
 The repository ships CUDA kernels under `kernels/gpu/`, and it advertises "scalable kernel implementations" in its README.
 So before writing a fused kernel of my own, I wanted to know what the existing kernels do and how much of the runtime they already cover.
 
-The short answer is that they cover none of it.
+> **Update, 2026-12-09.** This trace is of `b24a3d0` and is out of date on the kernels.
+> The authors' PR #4 (merged 2026-06-24) added a built, bound and tested CUDA forward and backward, used by their nanochat model; see the README's update and [`benchmarks/l4_vs_upstream.md`](../benchmarks/l4_vs_upstream.md).
+> The `cumsum` analysis of `misc/race.py` still holds.
+
+At `b24a3d0`, the short answer was that they covered none of it.
 The `.cu` files in that repository are not built, not bound to Python, and not called by any code path.
 Every model in the repository runs a pure PyTorch implementation, and in the causal (autoregressive) case that implementation materializes a five-dimensional intermediate tensor whose size grows linearly with sequence length.
 That tensor is the memory wall.
@@ -171,7 +175,7 @@ So there is no single place to fix this, and the causal copy in `misc/race.py` i
 
 | Claim | Verdict |
 |---|---|
-| `kernels/gpu/*.cu` are unused at runtime | Confirmed. No build script, no Python bindings, no call sites. |
+| `kernels/gpu/*.cu` are unused at runtime | Confirmed at `b24a3d0` (no build script, no Python bindings, no call sites). No longer true since their PR #4. |
 | The real path is PyTorch `cumsum` + `matmul` | Confirmed. `misc/race.py:108-109` and `misc/race.py:135-138`. |
 | It materializes a large intermediate tensor | Confirmed. `B_pref` is 5-D, `[N, T, L, R, d_k]`, plus a same-shape broadcast product, `E_pref`, and a `.contiguous()` copy. |
 | That tensor is what caps context length | Consistent with measurement. `B_pref` alone is 128 KB/token by arithmetic; measured peak is a flat 277 KB/token across a 16x range of `T`, and the A100-40GB sweep OOMs at T=131072. |

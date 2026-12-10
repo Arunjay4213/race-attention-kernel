@@ -725,7 +725,7 @@ No dW: W is a fixed buffer.
 | B4 | non-causal K2 (tree reduce) | dβ from per-CTA partials, fixed tree |
 
 Why two B3 kernels and not one: dΦ_Q needs prefix states (walk forward), dΦ_K and dV need suffix states (walk backward).
-One backward walk could recover prefixes by subtracting (B ← B - Φ_Kᵀ V, which the authors' unused backward kernel does), but subtracting from large running sums loses precision, and it is unnecessary because the tile prefixes are saved.
+One backward walk could recover prefixes by subtracting (B ← B - Φ_Kᵀ V, which the authors' backward kernel did at `b24a3d0`; since their PR #4 it rebuilds the prefixes by a forward scan instead), but subtracting from large running sums loses precision, and it is unnecessary because the tile prefixes are saved.
 
 ### 11.3 Saved versus recomputed
 

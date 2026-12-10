@@ -1,0 +1,222 @@
+[
+ {
+  "d": 64,
+  "T": 1024,
+  "fwd_chunk": 1024,
+  "bridge_ourPerBucketRef_vs_upCumsumRef": {
+   "max_abs": 3.3306690738754696e-16,
+   "rel_max": 2.248591094813278e-17,
+   "rel_rms": 8.41491686394827e-17
+  },
+  "bridge_ourGlobalRef_vs_globalFromUpProbs": {
+   "max_abs": 4.440892098500626e-16,
+   "rel_max": 1.199228246008608e-16,
+   "rel_rms": 1.380477208669561e-16
+  },
+  "bf16_floor_F_of_ref": 0.02350905119176261,
+  "up_kernel_vs_up_ref": {
+   "max_abs": 3.6702045616010537e-06,
+   "rel_max": 2.477817252422648e-07,
+   "rel_rms": 1.395911150891449e-07
+  },
+  "up_kernel_run_to_run_maxabs": 2.86102294921875e-06,
+  "ours_v2a_vs_global_ref": {
+   "max_abs": 0.005888048621554454,
+   "rel_max": 0.0015900215686898104,
+   "rel_rms": 0.0015477248753452953
+  },
+  "ours_v2b_vs_global_ref": {
+   "max_abs": 0.005888048621554454,
+   "rel_max": 0.0015900215686898104,
+   "rel_rms": 0.0015753123241344078
+  },
+  "ours_v2a_vs_up_ref (math gap)": {
+   "max_abs": 11.109123796849596,
+   "rel_max": 0.7499957602124794,
+   "rel_rms": 0.7499994527026647
+  },
+  "ours_v2a_vs_up_ref_div_L": {
+   "max_abs": 0.008327481105660728,
+   "rel_max": 0.0022488094062886365,
+   "rel_rms": 0.002739209537856405
+  },
+  "globalRef_vs_upRef_div_L": {
+   "max_abs": 0.008038339922160131,
+   "rel_max": 0.0021707277625176804,
+   "rel_rms": 0.002257416945292385
+  },
+  "ratio_mean_abs_upRef_over_globalRef": 3.999935373973818
+ },
+ {
+  "d": 64,
+  "T": 8192,
+  "fwd_chunk": 2048,
+  "bridge_ourPerBucketRef_vs_upCumsumRef": {
+   "max_abs": 3.3306690738754696e-16,
+   "rel_max": 2.2581188398444794e-17,
+   "rel_rms": 1.9652895348057464e-16
+  },
+  "bridge_ourGlobalRef_vs_globalFromUpProbs": {
+   "max_abs": 8.881784197001252e-16,
+   "rel_max": 2.4086194432545764e-16,
+   "rel_rms": 2.2806327188498994e-16
+  },
+  "bf16_floor_F_of_ref": 0.02509084532552741,
+  "up_kernel_vs_up_ref": {
+   "max_abs": 2.807556569450753e-06,
+   "rel_max": 1.9034603086607698e-07,
+   "rel_rms": 3.071491967799946e-07
+  },
+  "up_kernel_run_to_run_maxabs": 1.9073486328125e-06,
+  "ours_v2a_vs_global_ref": {
+   "max_abs": 0.006312785561524592,
+   "rel_max": 0.0017119418471931093,
+   "rel_rms": 0.001567234376523523
+  },
+  "ours_v2b_vs_global_ref": {
+   "max_abs": 0.006312785561524592,
+   "rel_max": 0.0017119418471931093,
+   "rel_rms": 0.0015944434742368669
+  },
+  "ours_v2a_vs_up_ref (math gap)": {
+   "max_abs": 11.06225105431058,
+   "rel_max": 0.7499957805103201,
+   "rel_rms": 0.750006753463465
+  },
+  "ours_v2a_vs_up_ref_div_L": {
+   "max_abs": 0.00969764127503886,
+   "rel_max": 0.0026299132071669093,
+   "rel_rms": 0.002590638910737536
+  },
+  "globalRef_vs_upRef_div_L": {
+   "max_abs": 0.009419343474482478,
+   "rel_max": 0.0025544413433960154,
+   "rel_rms": 0.002056860541359263
+  },
+  "ratio_mean_abs_upRef_over_globalRef": 4.000016775173087
+ },
+ {
+  "d": 128,
+  "T": 4096,
+  "fwd_chunk": 4096,
+  "bridge_ourPerBucketRef_vs_upCumsumRef": {
+   "max_abs": 2.6175885903256813e-09,
+   "rel_max": 1.7746659150648012e-10,
+   "rel_rms": 2.3226521851206922e-10
+  },
+  "bridge_ourGlobalRef_vs_globalFromUpProbs": {
+   "max_abs": 5.820855464300223e-10,
+   "rel_max": 1.5785370750644674e-10,
+   "rel_rms": 2.2882222424405306e-10
+  },
+  "bf16_floor_F_of_ref": 0.02296485193359743,
+  "up_kernel_vs_up_ref": {
+   "max_abs": 3.8258830059589854e-06,
+   "rel_max": 2.5938622252537796e-07,
+   "rel_rms": 3.412884107004336e-07
+  },
+  "up_kernel_run_to_run_maxabs": 3.814697265625e-06,
+  "ours_v2a_vs_global_ref": {
+   "max_abs": 0.005301827019597916,
+   "rel_max": 0.0014377835985350284,
+   "rel_rms": 0.0015680801681478658
+  },
+  "ours_v2b_vs_global_ref": {
+   "max_abs": 0.005301827019597916,
+   "rel_max": 0.0014377835985350284,
+   "rel_rms": 0.0016044661789302913
+  },
+  "ours_v2a_vs_up_ref (math gap)": {
+   "max_abs": 11.06225412614549,
+   "rel_max": 0.7499958325770653,
+   "rel_rms": 0.7499940181798784
+  },
+  "ours_v2a_vs_up_ref_div_L": {
+   "max_abs": 0.007061236863172393,
+   "rel_max": 0.0019149436126953759,
+   "rel_rms": 0.0019234582075116022
+  },
+  "globalRef_vs_upRef_div_L": {
+   "max_abs": 0.005502280447483576,
+   "rel_max": 0.0014921687237430502,
+   "rel_rms": 0.0011115554356008195
+  },
+  "ratio_mean_abs_upRef_over_globalRef": 3.9999297309948285
+ },
+ {
+  "d": 64,
+  "T": 65536,
+  "fwd_chunk": 2048,
+  "bf16_floor_F_of_ref": 0.015482842234131766,
+  "up_kernel_vs_up_ref": {
+   "max_abs": 2.928770328480823e-06,
+   "rel_max": 2.3667241594761246e-07,
+   "rel_rms": 4.155823099898523e-07
+  },
+  "up_kernel_run_to_run_maxabs": 1.9073486328125e-06,
+  "ours_v2a_vs_global_ref": {
+   "max_abs": 0.003905181694991322,
+   "rel_max": 0.0012622809519163868,
+   "rel_rms": 0.0015816384228453842
+  },
+  "ours_v2b_vs_global_ref": {
+   "max_abs": 0.003905181694991322,
+   "rel_max": 0.0012622809519163868,
+   "rel_rms": 0.0016104588130826936
+  },
+  "ours_v2a_vs_up_ref (math gap)": {
+   "max_abs": 9.281035277592753,
+   "rel_max": 0.7499956620983227,
+   "rel_rms": 0.7500073228371584
+  },
+  "ours_v2a_vs_up_ref_div_L": {
+   "max_abs": 0.008676500465147258,
+   "rel_max": 0.0028045740658976777,
+   "rel_rms": 0.002449467764566886
+  },
+  "globalRef_vs_upRef_div_L": {
+   "max_abs": 0.00872867350853827,
+   "rel_max": 0.002821438372540794,
+   "rel_rms": 0.001862777848280208
+  },
+  "ratio_mean_abs_upRef_over_globalRef": 4.000010331274742
+ },
+ {
+  "d": 64,
+  "T": 262144,
+  "fwd_chunk": 8192,
+  "bf16_floor_F_of_ref": 0.015606139320070156,
+  "up_kernel_vs_up_ref": {
+   "max_abs": 4.794921268924668e-06,
+   "rel_max": 3.636019766688499e-07,
+   "rel_rms": 2.578630507787522e-06
+  },
+  "up_kernel_run_to_run_maxabs": 9.5367431640625e-07,
+  "ours_v2a_vs_global_ref": {
+   "max_abs": 0.003885562839385015,
+   "rel_max": 0.0011785593446475874,
+   "rel_rms": 0.0016033441860076139
+  },
+  "ours_v2b_vs_global_ref": {
+   "max_abs": 0.004026019351818677,
+   "rel_max": 0.0012211622678502147,
+   "rel_rms": 0.0016353664706236124
+  },
+  "ours_v2a_vs_up_ref (math gap)": {
+   "max_abs": 9.890405533657926,
+   "rel_max": 0.749995839431384,
+   "rel_rms": 0.7499998038677024
+  },
+  "ours_v2a_vs_up_ref_div_L": {
+   "max_abs": 0.014166045792929169,
+   "rel_max": 0.004296881607022202,
+   "rel_rms": 0.002461053785111927
+  },
+  "globalRef_vs_upRef_div_L": {
+   "max_abs": 0.01414504677253332,
+   "rel_max": 0.004290512129906052,
+   "rel_rms": 0.0018645343376578745
+  },
+  "ratio_mean_abs_upRef_over_globalRef": 4.000005251083215
+ }
+]
