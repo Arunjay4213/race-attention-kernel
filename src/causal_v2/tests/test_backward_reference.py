@@ -14,6 +14,11 @@ import math
 import pytest
 import torch
 
+from causal_numerics import (
+    BETA_GRAD_TOL_FACTOR,
+    grad_error_ratio,
+    grads_and_scales,
+)
 from reference import (
     race_causal_backward_emulation,
     race_causal_backward_reference,
@@ -205,3 +210,38 @@ def test_largest_relative_errors_over_the_grid():
     print("worst relative errors:", {f"{kind} {name}": f"{error:.1e}"
                                      for (kind, name), error in worst.items()})
     assert max(worst.values()) <= FP64_TOL
+
+
+# (d, P, L, T, tile, chunk): config A with the forward's tile of 2048 over
+# two tiles, the training shape with short tiles, and the largest state.
+FP32_CASES = [(64, 4, 4, 2600, 2048, 32), (128, 3, 3, 700, 64, 32), (128, 5, 4, 300, 128, 32),
+              (64, 1, 1, 333, 32, 32)]
+
+
+@pytest.mark.parametrize("head_dim, num_planes, num_tables, seq_len, tile_tokens, chunk_tokens",
+                         FP32_CASES)
+@pytest.mark.parametrize("beta_value", [1.0 / 8, 1.0, 4.0])
+def test_fp32_emulation_error_is_far_inside_the_tolerance(head_dim, num_planes, num_tables, seq_len,
+                                                          tile_tokens, chunk_tokens, beta_value):
+    # The fp32 part of the GPU tolerance (causal_numerics.py, "Gradients"):
+    # the kernels' decomposition run in fp32 on bf16-representable inputs
+    # must use at most 10% of the absolute term 5e-5 max(1, beta) S_G (and of
+    # 1e-6 max(1, beta) S_beta), measured without the bf16 output rounding.
+    gen = torch.Generator().manual_seed(seq_len + num_planes)
+    shape = (1, 2, seq_len, head_dim)
+    q, k, v, grad_o = (torch.randn(shape, generator=gen).to(torch.bfloat16).float() for _ in range(4))
+    W = torch.randn(num_tables, num_planes, head_dim, generator=gen)
+    ref = race_causal_backward_reference(grad_o.double(), q.double(), k.double(), v.double(),
+                                         W.double(), torch.tensor(beta_value, dtype=torch.float64),
+                                         return_scales=True)
+    (dq, dk, dv, dbeta), scales = grads_and_scales(ref, W.double(), beta_value)
+    got = race_causal_backward_emulation(grad_o, q, k, v, W, torch.tensor(beta_value),
+                                         tile_tokens, chunk_tokens)
+    used = {name: grad_error_ratio(out, expected, scale, beta_value, rounding=0.0)
+            for name, out, expected, scale in zip(("dq", "dk", "dv"), got[:3], (dq, dk, dv),
+                                                  scales[:3], strict=True)}
+    used["dbeta"] = abs(got.dbeta.item() - dbeta.item()) / (
+        BETA_GRAD_TOL_FACTOR * max(1.0, beta_value) * scales[3])
+    print(f"fp32 emulation, fraction of the absolute term: "
+          f"{ {name: f'{value:.3f}' for name, value in used.items()} }")
+    assert max(used.values()) <= 0.1, used

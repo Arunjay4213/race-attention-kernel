@@ -110,6 +110,38 @@ for a v2b built with the single bf16 carry: that rounds the differently
 ordered state sums to 2^-8, and on an A10G two cases of the test's grid
 (d = 128, P = 4, L = 4, T = 129 and d = 128, P = 3, L = 2, T = 10000)
 differed by more than one ulp, so the check is skipped for that build.
+
+Gradients (test_backward_cuda.py). dq, dk, dv (bf16) and d beta (fp32) are
+compared with the fp64 reference (race_causal_backward_reference, which
+test_backward_reference.py checks against autograd) on the same bf16 q, k, v
+and dO:
+
+    |G - G_ref| <= 2^-8 |G_ref| + 5e-5 max(1, beta) S_G,    |dbeta - dbeta_ref| <= 1e-6 max(1, beta) S_beta
+
+This is the non-causal backward's tolerance (src/noncausal/tests/numerics.py,
+"Gradients"), with the totals replaced by the prefix and suffix states:
+  - 2^-8 is the final bf16 rounding of each gradient (round to nearest, 8
+    significant bits), and it is tight: about half of all elements sit within
+    a factor 2 of it.
+  - S_G is the scale of the fp32 error, per head. dq and dk carry the tanh
+    derivative 1 - u^2, which fp32 evaluates with an absolute error near
+    2^-23, and the corner gradient's two terms (y / Den and A dDen on the
+    query side, ZB v and ZA on the key side) can nearly cancel, so
+      S_dq = head max of sum_{l,t} beta h_scale_{l,t} |w_{l,t}|,
+    with h_scale = sum_r phi |c_{r,t}| (|first term| + |second term|), the
+    same for dk, S_dv = head max of |dv_ref| and S_beta = the sum of h_scale
+    over every term (race_causal_backward_reference(..., return_scales=True)).
+  - The constants are the non-causal ones. The causal kernels sum fewer
+    terms at a time than the non-causal ones (sub-chunks of 32, tiles of at
+    most 4096, then a sequential scan over tiles, against the non-causal
+    2048-token tiles and a tree over the whole sequence), so the fp32 error
+    is of the same kind and size. test_backward_reference.py measures it:
+    race_causal_backward_emulation (the kernels' tiles, sub-chunks, scans and
+    state updates) run in fp32 against fp64 uses at most a few percent of
+    the absolute term on its grid
+    (test_fp32_emulation_error_is_far_inside_the_tolerance asserts 10%), so
+    a GPU failure at this tolerance points at a kernel bug, not at a
+    tolerance that was too tight.
 """
 from __future__ import annotations
 
@@ -204,3 +236,69 @@ def assert_states_close(mass, values, ref_mass, ref_values, v: torch.Tensor, var
     values_bound = mass_bound.unsqueeze(-1) * value_scale
     values_worst = ((values.double() - ref_values).abs() / values_bound).max().item()
     assert values_worst <= 1.0, f"B error exceeds tolerance by {values_worst:.3f}x"
+
+
+# Backward tolerances, derived in the "Gradients" part of the docstring.
+BF16_UNIT_ROUNDOFF = 2.0**-8
+GRAD_ATOL_FACTOR = 5e-5
+BETA_GRAD_TOL_FACTOR = 1e-6
+
+
+def reference_backward(grad_o, q, k, v, W, beta: float):
+    """fp64 reference gradients and the error scales of the tolerances.
+
+    Returns:
+        (dq, dk, dv, dbeta) in fp64, and the scales (dq, dk, dv as [B, H, 1, 1],
+        dbeta as a float) described in the module docstring.
+    """
+    from reference import race_causal_backward_reference
+
+    beta64 = torch.tensor(beta, dtype=torch.float64, device=q.device)
+    W64 = W.double()
+    got = race_causal_backward_reference(
+        grad_o.double(), q.double(), k.double(), v.double(), W64, beta64, return_scales=True)
+    return grads_and_scales(got, W64, beta)
+
+
+def grads_and_scales(got, W64: torch.Tensor, beta: float):
+    """(dq, dk, dv, dbeta) and the tolerance scales from a CausalBackward with scales."""
+
+    def pre_tanh_scale(h_scale):
+        # Head maximum of sum_{l,t} beta h_scale_{l,t} |w_{l,t}|: the scale of
+        # the gradient with respect to u, pushed through W without the tanh
+        # derivative.
+        magnitude = torch.einsum("bhnlp,lpd->bhnd", abs(beta) * h_scale, W64.abs())
+        return magnitude.amax(dim=(2, 3), keepdim=True)
+
+    grads = (got.dq, got.dk, got.dv, got.dbeta)
+    scales = (
+        pre_tanh_scale(got.h_q_scale),
+        pre_tanh_scale(got.h_k_scale),
+        got.dv.abs().amax(dim=(2, 3), keepdim=True),
+        (got.h_q_scale.sum() + got.h_k_scale.sum()).item(),
+    )
+    return grads, scales
+
+
+def grad_error_ratio(out: torch.Tensor, ref: torch.Tensor, scale: torch.Tensor, beta: float,
+                     rounding: float = BF16_UNIT_ROUNDOFF) -> float:
+    """Worst |out - ref| as a fraction of the gradient bound (rounding: the relative term)."""
+    error = (out.double() - ref).abs()
+    bound = rounding * ref.abs() + GRAD_ATOL_FACTOR * max(1.0, beta) * scale
+    return (error / bound).max().item() if error.numel() else 0.0
+
+
+def assert_grad_close(out: torch.Tensor, ref: torch.Tensor, scale: torch.Tensor, beta: float,
+                      name: str) -> float:
+    """Checks a bf16 kernel gradient against the fp64 reference; returns the worst fraction of the bound."""
+    worst = grad_error_ratio(out, ref, scale, beta)
+    assert worst <= 1.0, f"{name} error exceeds tolerance by {worst:.3f}x"
+    return worst
+
+
+def assert_beta_grad_close(got: torch.Tensor, ref: torch.Tensor, scale: float, beta: float) -> float:
+    """Checks the fp32 d beta against the fp64 reference; returns the error as a fraction of the bound."""
+    error = abs(got.item() - ref.item())
+    bound = BETA_GRAD_TOL_FACTOR * max(1.0, beta) * scale
+    assert error <= bound, f"d beta error {error:.3e} exceeds {bound:.3e}"
+    return error / bound if bound > 0 else 0.0
