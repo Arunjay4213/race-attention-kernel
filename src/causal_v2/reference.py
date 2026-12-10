@@ -257,3 +257,270 @@ def race_causal_chunked_emulation(
         final_mass=running_mass.reshape(batch, heads, num_tables, corners),
         final_values=running_values.reshape(batch, heads, num_tables, corners, head_dim),
     )
+
+
+# ---------------------------------------------------------------------------
+# Backward (BACKWARD_DERIVATION.md)
+# ---------------------------------------------------------------------------
+
+soft_hash = _noncausal.soft_hash
+hash_backward = _noncausal.hash_backward
+
+
+class CausalBackward(NamedTuple):
+    """Outputs of race_causal_backward_reference and race_causal_backward_emulation.
+
+    dq, dk, dv: shapes of q, k, v. dbeta: 0-dim.
+    inv_den, grad_den: [B, H, T], the per-token weights 1 / Den_i and
+        dL/dDen_i = -(g_i . Num_i) / Den_i^2 (0 where Den_i = 0).
+    h_q, h_k: [B, H, T, L, P], h_t = sum_r phi[r] dphi[r] c_{r,t} per side.
+    h_q_scale, h_k_scale: same shapes, the h of the absolute values of the two
+        terms of each dphi (None unless return_scales); the tests derive the
+        fp32 error scale of dq, dk and d beta from them.
+    """
+
+    dq: torch.Tensor
+    dk: torch.Tensor
+    dv: torch.Tensor
+    dbeta: torch.Tensor
+    inv_den: torch.Tensor
+    grad_den: torch.Tensor
+    h_q: torch.Tensor
+    h_k: torch.Tensor
+    h_q_scale: torch.Tensor | None
+    h_k_scale: torch.Tensor | None
+
+
+def _suffix_states(phi_q: torch.Tensor, weighted: torch.Tensor, weights: torch.Tensor,
+                   block_tokens: int):
+    """Yields (begin, end, ZA [.., n, S], ZB [.., n, S, d]) block by block from the end.
+
+    ZA[..., t, :] = sum_{i >= begin + t} phi_q[i] * weights[i] and
+    ZB[..., t, :, :] = sum_{i >= begin + t} phi_q[i] (x) weighted[i]: the
+    inclusive suffix states, a carried total plus a reversed cumsum per block.
+    """
+    seq_len = phi_q.shape[-2]
+    carry_mass = phi_q.new_zeros(*phi_q.shape[:-2], phi_q.shape[-1])
+    carry_values = phi_q.new_zeros(*phi_q.shape[:-2], phi_q.shape[-1], weighted.shape[-1])
+    last_begin = ((seq_len - 1) // block_tokens) * block_tokens
+    for begin in range(last_begin, -1, -block_tokens):
+        end = min(seq_len, begin + block_tokens)
+        block_phi = phi_q[..., begin:end, :]
+        block_mass = block_phi * weights[..., begin:end, None]
+        block_values = block_phi.unsqueeze(-1) * weighted[..., begin:end, :].unsqueeze(-2)
+        mass = carry_mass.unsqueeze(-2) + block_mass.flip(-2).cumsum(-2).flip(-2)
+        values = carry_values.unsqueeze(-3) + block_values.flip(-3).cumsum(-3).flip(-3)
+        yield begin, end, mass, values
+        carry_mass = mass[..., 0, :]
+        carry_values = values[..., 0, :, :]
+
+
+def _split_tables(x: torch.Tensor, num_tables: int) -> torch.Tensor:
+    """[..., S] -> [..., L, R]."""
+    return x.unflatten(-1, (num_tables, x.shape[-1] // num_tables))
+
+
+def _hash_both_sides(grad_phi_q, grad_phi_k, grad_phi_q_scale, grad_phi_k_scale,
+                     q, k, W, beta):
+    """hash_backward for queries and keys; returns dq, dk, dbeta, h_q, h_k and the h scales."""
+    num_tables = W.shape[0]
+    results = []
+    for x, grad_phi, grad_phi_scale in ((q, grad_phi_q, grad_phi_q_scale),
+                                        (k, grad_phi_k, grad_phi_k_scale)):
+        phi, u, prob_plus, prob_minus = soft_hash(x, W, beta)
+        scale = None if grad_phi_scale is None else _split_tables(grad_phi_scale, num_tables)
+        out = hash_backward(_split_tables(grad_phi, num_tables), phi, u, prob_plus, prob_minus,
+                            W, beta, scale)
+        results.append((u, *out))
+    (u_q, dq, h_q, *h_q_scale), (u_k, dk, h_k, *h_k_scale) = results
+    dbeta = (u_q * h_q).sum() + (u_k * h_k).sum()
+    return dq, dk, dbeta, h_q, h_k, (h_q_scale or [None])[0], (h_k_scale or [None])[0]
+
+
+def _token_weights(den: torch.Tensor, grad_num_dot: torch.Tensor):
+    """(1 / Den, dL/dDen = -(g . Num) / Den^2), both 0 where Den = 0."""
+    empty = den == 0
+    inv_den = torch.where(empty, torch.zeros_like(den), 1.0 / torch.where(empty, 1.0, den))
+    return inv_den, -(grad_num_dot * inv_den) * inv_den
+
+
+def race_causal_backward_reference(
+    grad_o: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, W: torch.Tensor,
+    beta: torch.Tensor, block_tokens: int = DEFAULT_BLOCK_TOKENS, return_scales: bool = False,
+) -> CausalBackward:
+    """Vector-Jacobian product of race_causal_reference from its prefix and suffix states.
+
+    With g_i = grad_o[i], the inclusive prefix states (A_i, B_i) of the
+    forward and the inclusive suffix states
+        ZB_j = sum_{i >= j} Phi_Q,i (x) g_i / Den_i,   ZA_j = sum_{i >= j} Phi_Q,i dDen_i:
+      query side  y_i = B_i g_i,  Den_i = Phi_Q,i . A_i,  gNum_i = Phi_Q,i . y_i,
+                  dDen_i = -gNum_i / Den_i^2,  dPhi_Q,i = y_i / Den_i + A_i dDen_i
+      key side    dv_j = ZB_j^T Phi_K,j,  dPhi_K,j = ZB_j v_j + ZA_j
+    then both sides through hash_backward (the non-causal reference's chain
+    rule through phi, tanh and the planes). Queries whose Den is exactly 0
+    have output 0 and no gradient, as in the forward's torch.where.
+    Memory is O(B * H * block * S * d) at any T.
+    """
+    phi_q = features(q, W, beta, bernoulli=True)
+    phi_k = features(k, W, beta, bernoulli=True)
+    seq_len = q.shape[-2]
+    batch_shape = q.shape[:-2]
+    inv_den = q.new_empty(*batch_shape, seq_len)
+    grad_den = q.new_empty(*batch_shape, seq_len)
+    grad_phi_q = torch.empty_like(phi_q)
+    grad_phi_q_scale = torch.empty_like(phi_q) if return_scales else None
+    for begin, end, mass, values in _prefix_states(phi_k, v, block_tokens):
+        query = phi_q[..., begin:end, :]
+        y = torch.einsum("...tsd,...td->...ts", values, grad_o[..., begin:end, :])
+        den = torch.einsum("...ts,...ts->...t", query, mass)
+        block_inv, block_grad_den = _token_weights(den, torch.einsum("...ts,...ts->...t", query, y))
+        inv_den[..., begin:end] = block_inv
+        grad_den[..., begin:end] = block_grad_den
+        value_term = y * block_inv[..., None]
+        mass_term = mass * block_grad_den[..., None]
+        grad_phi_q[..., begin:end, :] = value_term + mass_term
+        if return_scales:
+            grad_phi_q_scale[..., begin:end, :] = value_term.abs() + mass_term.abs()
+
+    dv = torch.empty_like(v)
+    grad_phi_k = torch.empty_like(phi_k)
+    grad_phi_k_scale = torch.empty_like(phi_k) if return_scales else None
+    scaled_grad = grad_o * inv_den[..., None]
+    for begin, end, mass, values in _suffix_states(phi_q, scaled_grad, grad_den, block_tokens):
+        key = phi_k[..., begin:end, :]
+        dv[..., begin:end, :] = torch.einsum("...ts,...tsd->...td", key, values)
+        value_term = torch.einsum("...tsd,...td->...ts", values, v[..., begin:end, :])
+        grad_phi_k[..., begin:end, :] = value_term + mass
+        if return_scales:
+            grad_phi_k_scale[..., begin:end, :] = value_term.abs() + mass.abs()
+
+    dq, dk, dbeta, h_q, h_k, h_q_scale, h_k_scale = _hash_both_sides(
+        grad_phi_q, grad_phi_k, grad_phi_q_scale, grad_phi_k_scale, q, k, W, beta)
+    return CausalBackward(dq, dk, dv, dbeta, inv_den, grad_den, h_q, h_k, h_q_scale, h_k_scale)
+
+
+def race_causal_backward_emulation(
+    grad_o: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, W: torch.Tensor,
+    beta: torch.Tensor, tile_tokens: int, chunk_tokens: int,
+) -> CausalBackward:
+    """The backward kernels' decomposition in PyTorch, in the dtype of the inputs.
+
+    Forward K1 + K2 give the exclusive prefix (A, B) at every tile start (the
+    workspace the training forward saves). Then, per stream:
+      B3a  every tile walks its sub-chunks in order from its prefix. For a
+           sub-chunk with rows Phi_Q, Phi_K, V, g (C rows each):
+               Y     = g B^T + tril(g V^T) Phi_K         (y_i = B_i g_i)
+               A_inc = A + tril(1) Phi_K                 (A_i, inclusive)
+               Den   = rowsum(Phi_Q * A_inc),  gNum = rowsum(Phi_Q * Y)
+               dDen  = -gNum / Den^2,  dPhi_Q = Y / Den + A_inc dDen
+               A += colsum(Phi_K),  B += Phi_K^T V
+           and writes the per-token weights (1 / Den, dDen).
+      B1   per tile, ZB_t = Phi_Q^T (g / Den) and ZA_t = Phi_Q^T dDen.
+      B2   exclusive scan over tiles from the end: tile t starts from the sum
+           of tiles t + 1 .. last.
+      B3b  every tile walks its sub-chunks in reverse order from that suffix:
+               E     = tril(ghat V^T) + tril(dDen 1^T)    (E_ij = <ghat_i, vhat_j>)
+               G     = tril(Phi_Q Phi_K^T)
+               dPhi_K = V ZB^T + 1 ZA^T + E^T Phi_Q
+               dV    = Phi_K ZB + G^T ghat              (ghat = g / Den)
+               ZB += Phi_Q^T ghat,  ZA += Phi_Q^T dDen
+    Rows past T contribute nothing (Phi_K = 0, g = 0, weights 0).
+    All tiles run in lockstep (vectorized over the tile axis), which is
+    equivalent because tiles are independent once their states are known.
+    """
+    if tile_tokens <= 0 or chunk_tokens <= 0 or tile_tokens % chunk_tokens != 0:
+        raise ValueError("tile_tokens must be a positive multiple of chunk_tokens")
+    batch, heads, seq_len, head_dim = q.shape
+    num_tiles = max(1, -(-seq_len // tile_tokens))
+    padded = num_tiles * tile_tokens
+
+    def pad_rows(x: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.pad(x, (0, 0, 0, padded - seq_len))
+
+    def by_tile(x: torch.Tensor) -> torch.Tensor:
+        return x.reshape(batch, heads, num_tiles, tile_tokens, x.shape[-1])
+
+    phi_q = by_tile(pad_rows(features(q, W, beta, bernoulli=True)))
+    phi_k = by_tile(pad_rows(features(k, W, beta, bernoulli=True)))  # zero past T
+    values = by_tile(pad_rows(v))
+    grads = by_tile(pad_rows(grad_o))                                 # zero past T
+
+    def exclusive_scan(totals: torch.Tensor, reverse: bool) -> torch.Tensor:
+        out = torch.empty_like(totals)
+        running = torch.zeros_like(totals[:, :, 0])
+        order = range(num_tiles - 1, -1, -1) if reverse else range(num_tiles)
+        for tile in order:
+            out[:, :, tile] = running
+            running = running + totals[:, :, tile]
+        return out
+
+    # Forward K1 + K2: the saved workspace.
+    prefix_mass = exclusive_scan(phi_k.sum(dim=-2), reverse=False)
+    prefix_values = exclusive_scan(phi_k.transpose(-1, -2) @ values, reverse=False)
+
+    chunks = range(0, tile_tokens, chunk_tokens)
+    causal = torch.ones(chunk_tokens, chunk_tokens, dtype=torch.bool, device=q.device).tril()
+    lower = causal.to(q.dtype)
+
+    def masked(x: torch.Tensor) -> torch.Tensor:
+        return torch.where(causal, x, torch.zeros_like(x))
+
+    # B3a: query side, sub-chunks in order.
+    mass, weighted = prefix_mass.clone(), prefix_values.clone()
+    grad_phi_q = torch.empty_like(phi_q)
+    grad_phi_q_scale = torch.empty_like(phi_q)
+    inv_den = q.new_empty(batch, heads, num_tiles, tile_tokens)
+    grad_den = q.new_empty(batch, heads, num_tiles, tile_tokens)
+    for begin in chunks:
+        rows = slice(begin, begin + chunk_tokens)
+        chunk_q, chunk_k, chunk_v, chunk_g = (x[..., rows, :] for x in (phi_q, phi_k, values, grads))
+        y = chunk_g @ weighted.transpose(-1, -2) + masked(chunk_g @ chunk_v.transpose(-1, -2)) @ chunk_k
+        mass_inclusive = mass.unsqueeze(-2) + lower @ chunk_k
+        block_inv, block_grad_den = _token_weights((chunk_q * mass_inclusive).sum(-1),
+                                                   (chunk_q * y).sum(-1))
+        inv_den[..., rows], grad_den[..., rows] = block_inv, block_grad_den
+        value_term = y * block_inv[..., None]
+        mass_term = mass_inclusive * block_grad_den[..., None]
+        grad_phi_q[..., rows, :] = value_term + mass_term
+        grad_phi_q_scale[..., rows, :] = value_term.abs() + mass_term.abs()
+        mass = mass + chunk_k.sum(dim=-2)
+        weighted = weighted + chunk_k.transpose(-1, -2) @ chunk_v
+
+    # B1 + B2: tile totals of the suffix state, scanned from the end.
+    scaled_grads = grads * inv_den[..., None]
+    suffix_mass = exclusive_scan((phi_q * grad_den[..., None]).sum(dim=-2), reverse=True)
+    suffix_values = exclusive_scan(phi_q.transpose(-1, -2) @ scaled_grads, reverse=True)
+
+    # B3b: key side, sub-chunks in reverse order.
+    grad_phi_k = torch.empty_like(phi_k)
+    grad_phi_k_scale = torch.empty_like(phi_k)
+    dv = torch.empty_like(values)
+    for begin in reversed(chunks):
+        rows = slice(begin, begin + chunk_tokens)
+        chunk_q, chunk_k, chunk_v, chunk_g = (
+            x[..., rows, :] for x in (phi_q, phi_k, values, scaled_grads))
+        chunk_grad_den = grad_den[..., rows]
+        # E[i, j] = ghat_i . v_j + dDen_i for j <= i.
+        e = masked(chunk_g @ chunk_v.transpose(-1, -2) + chunk_grad_den[..., None])
+        gram = masked(chunk_q @ chunk_k.transpose(-1, -2))
+        carry_term = chunk_v @ suffix_values.transpose(-1, -2) + suffix_mass.unsqueeze(-2)
+        intra_term = e.transpose(-1, -2) @ chunk_q
+        grad_phi_k[..., rows, :] = carry_term + intra_term
+        # The scale takes the two terms of dPhi_K = ZB v + ZA in absolute
+        # value, the same split as the reference (it is only a tolerance).
+        value_scale = (chunk_v @ suffix_values.transpose(-1, -2)
+                       + masked(chunk_g @ chunk_v.transpose(-1, -2)).transpose(-1, -2) @ chunk_q)
+        grad_phi_k_scale[..., rows, :] = value_scale.abs() + (carry_term + intra_term - value_scale).abs()
+        dv[..., rows, :] = chunk_k @ suffix_values + gram.transpose(-1, -2) @ chunk_g
+        suffix_mass = suffix_mass + (chunk_q * chunk_grad_den[..., None]).sum(dim=-2)
+        suffix_values = suffix_values + chunk_q.transpose(-1, -2) @ chunk_g
+
+    def unpad(x: torch.Tensor) -> torch.Tensor:
+        return x.reshape(batch, heads, padded, *x.shape[4:])[:, :, :seq_len]
+
+    dq, dk, dbeta, h_q, h_k, h_q_scale, h_k_scale = _hash_both_sides(
+        unpad(grad_phi_q), unpad(grad_phi_k), unpad(grad_phi_q_scale), unpad(grad_phi_k_scale),
+        q, k, W, beta)
+    inv_den = inv_den.reshape(batch, heads, padded)[:, :, :seq_len]
+    grad_den = grad_den.reshape(batch, heads, padded)[:, :, :seq_len]
+    return CausalBackward(dq, dk, unpad(dv), dbeta, inv_den, grad_den, h_q, h_k, h_q_scale, h_k_scale)
