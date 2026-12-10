@@ -110,10 +110,26 @@ cudaError_t race_causal_tile_sums(const __nv_bfloat16* k, const __nv_bfloat16* v
                                   const CausalShape& shape, int tile_tokens, cudaStream_t stream,
                                   Variant variant = Variant::kCudaCores);
 
+// Direction of the exclusive scan over tiles: kForward gives tile t the sum
+// of tiles 0..t-1 (the forward's prefixes), kReverse the sum of tiles
+// t+1..last (the backward's suffixes).
+enum class ScanOrder { kForward, kReverse };
+
 // K2: in-place exclusive scan over tiles; writes the inclusive total to
 // final_state unless it is nullptr.
 cudaError_t race_causal_tile_scan(float* workspace, float* final_state, const CausalShape& shape,
-                                  int tile_tokens, cudaStream_t stream);
+                                  int tile_tokens, cudaStream_t stream,
+                                  ScanOrder order = ScanOrder::kForward);
+
+// K1 with per-token weights (the backward's B1): per tile, sums of
+// Phi(rows_i) * w_i.y and Phi(rows_i) (x) row_values_i * w_i.x, with
+// token_weights [BH, T] float2 w_i. Any positive tile length.
+cudaError_t race_causal_weighted_tile_sums(const __nv_bfloat16* rows,
+                                           const __nv_bfloat16* row_values,
+                                           const float2* token_weights, const float* planes,
+                                           const float* beta, float* workspace,
+                                           const CausalShape& shape, int tile_tokens,
+                                           cudaStream_t stream);
 
 // K3: the outputs, reading the scanned workspace.
 cudaError_t race_causal_output(const __nv_bfloat16* q, const __nv_bfloat16* k,

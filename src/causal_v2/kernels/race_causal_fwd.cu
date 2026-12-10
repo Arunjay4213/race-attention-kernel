@@ -238,9 +238,16 @@ struct OutputPassTraits {
 // ownership, the summation order and the workspace slice are identical.
 // Grid: x = num_tiles * num_tables (table fastest, so the L CTAs of a tile
 // share K and V through L2), y = batch_heads.
-template <int D, int P>
+//
+// The backward's suffix tile totals (B1, BACKWARD_DERIVATION.md section 7.2)
+// are this kernel with kWeighted = true over (queries, dO): token i's value
+// row is scaled by token_weights[i].x = 1 / Den_i and its mass by
+// token_weights[i].y = dDen_i, exactly the non-causal backward's weighted
+// build. With kWeighted = false token_weights is nullptr and unused.
+template <int D, int P, bool kWeighted>
 __global__ void __launch_bounds__(kThreads)
     tile_sums_kernel(const bf16* __restrict__ keys, const bf16* __restrict__ values,
+                     const float2* __restrict__ token_weights,
                      const float* __restrict__ planes, const float* __restrict__ beta_ptr,
                      float* __restrict__ workspace, int seq_len, int batch_heads, int num_tables,
                      int tile_tokens) {
@@ -271,6 +278,8 @@ __global__ void __launch_bounds__(kThreads)
 
     const bf16* key_rows = keys + static_cast<size_t>(bh) * seq_len * D;
     const bf16* value_rows = values + static_cast<size_t>(bh) * seq_len * D;
+    const float2* head_weights =
+        kWeighted ? token_weights + static_cast<size_t>(bh) * seq_len : nullptr;
 
     const int column = threadIdx.x % D;
     const int row_group = threadIdx.x / D;
@@ -283,8 +292,8 @@ __global__ void __launch_bounds__(kThreads)
     float mass = 0.0f;  // lane r: sum of phi[r] over the tokens this warp staged
 
     __syncthreads();  // planes_s is ready
-    stage_tokens<D, P, false>(key_rows, value_rows, nullptr, planes_s, beta, tile_begin, tile_end,
-                              probs_s[0], values_s[0], warp, lane, mass);
+    stage_tokens<D, P, kWeighted>(key_rows, value_rows, head_weights, planes_s, beta, tile_begin,
+                                  tile_end, probs_s[0], values_s[0], warp, lane, mass);
     __syncthreads();
 
     // Invariant at the top of iteration s: buffer s & 1 holds stage s and no
@@ -293,9 +302,10 @@ __global__ void __launch_bounds__(kThreads)
     for (int s = 0; s < num_stages; ++s) {
         const int buffer = s & 1;
         if (s + 1 < num_stages) {
-            stage_tokens<D, P, false>(key_rows, value_rows, nullptr, planes_s, beta,
-                                      tile_begin + (s + 1) * kStageTokens, tile_end,
-                                      probs_s[buffer ^ 1], values_s[buffer ^ 1], warp, lane, mass);
+            stage_tokens<D, P, kWeighted>(key_rows, value_rows, head_weights, planes_s, beta,
+                                          tile_begin + (s + 1) * kStageTokens, tile_end,
+                                          probs_s[buffer ^ 1], values_s[buffer ^ 1], warp, lane,
+                                          mass);
         }
         if (owns_rows) {
             accumulate_stage<D, P>(probs_s[buffer], values_s[buffer], column, first_row, acc);
@@ -332,6 +342,9 @@ __global__ void __launch_bounds__(kThreads)
 // consecutive floats of a tile, so every load and store is coalesced. The
 // loads of kScanUnroll tiles do not depend on the running sum, so they are
 // issued together before the sequential adds.
+// ScanOrder::kReverse walks the tiles from the last one instead, so tile t
+// receives the sum of tiles t+1..last: the backward's suffix scan (B2).
+template <ScanOrder kOrder>
 __global__ void __launch_bounds__(kThreads)
     tile_scan_kernel(float* __restrict__ workspace, float* __restrict__ final_state,
                      int64_t tile_floats, int num_tiles) {
@@ -344,13 +357,15 @@ __global__ void __launch_bounds__(kThreads)
         float totals[kScanUnroll];
 #pragma unroll
         for (int u = 0; u < kScanUnroll; ++u) {
-            const int tile = first + u;
-            totals[u] = tile < num_tiles ? column[tile * tile_floats] : 0.0f;
+            const int step = first + u;
+            const int tile = kOrder == ScanOrder::kForward ? step : num_tiles - 1 - step;
+            totals[u] = step < num_tiles ? column[tile * tile_floats] : 0.0f;
         }
 #pragma unroll
         for (int u = 0; u < kScanUnroll; ++u) {
-            const int tile = first + u;
-            if (tile < num_tiles) {
+            const int step = first + u;
+            const int tile = kOrder == ScanOrder::kForward ? step : num_tiles - 1 - step;
+            if (step < num_tiles) {
                 column[tile * tile_floats] = running;
                 running += totals[u];
             }
@@ -985,15 +1000,15 @@ cudaError_t race_causal_tile_sums(const bf16* k, const bf16* v, const float* pla
     return dispatch_shape(shape, [&](auto dim, auto planes_count) {
         constexpr int D = decltype(dim)::value;
         constexpr int P = decltype(planes_count)::value;
-        tile_sums_kernel<D, P><<<grid, kThreads, 0, stream>>>(
-            k, v, planes, beta, workspace, shape.seq_len, shape.batch_heads, shape.num_tables,
-            tile_tokens);
+        tile_sums_kernel<D, P, false><<<grid, kThreads, 0, stream>>>(
+            k, v, nullptr, planes, beta, workspace, shape.seq_len, shape.batch_heads,
+            shape.num_tables, tile_tokens);
         return cudaGetLastError();
     });
 }
 
 cudaError_t race_causal_tile_scan(float* workspace, float* final_state, const CausalShape& shape,
-                                  int tile_tokens, cudaStream_t stream) {
+                                  int tile_tokens, cudaStream_t stream, ScanOrder order) {
     // The scan does not depend on C, so it takes any positive tile length;
     // K1 and K3 enforce the multiple of their variant's C.
     if (!is_supported(shape) || tile_tokens <= 0 ||
@@ -1002,9 +1017,31 @@ cudaError_t race_causal_tile_scan(float* workspace, float* final_state, const Ca
     }
     const int64_t tile_floats = static_cast<int64_t>(final_state_floats(shape));
     const int64_t blocks = ceil_div64(tile_floats, kThreads);
-    tile_scan_kernel<<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
+    const auto kernel = order == ScanOrder::kForward ? tile_scan_kernel<ScanOrder::kForward>
+                                                     : tile_scan_kernel<ScanOrder::kReverse>;
+    kernel<<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
         workspace, final_state, tile_floats, num_tiles(shape, tile_tokens));
     return cudaGetLastError();
+}
+
+cudaError_t race_causal_weighted_tile_sums(const bf16* rows, const bf16* row_values,
+                                           const float2* token_weights, const float* planes,
+                                           const float* beta, float* workspace,
+                                           const CausalShape& shape, int tile_tokens,
+                                           cudaStream_t stream) {
+    if (!is_supported(shape) || tile_tokens <= 0 ||
+        tile_tokens > std::numeric_limits<int>::max() - shape.seq_len) {
+        return cudaErrorInvalidValue;
+    }
+    const dim3 grid(num_tiles(shape, tile_tokens) * shape.num_tables, shape.batch_heads);
+    return dispatch_shape(shape, [&](auto dim, auto planes_count) {
+        constexpr int D = decltype(dim)::value;
+        constexpr int P = decltype(planes_count)::value;
+        tile_sums_kernel<D, P, true><<<grid, kThreads, 0, stream>>>(
+            rows, row_values, token_weights, planes, beta, workspace, shape.seq_len,
+            shape.batch_heads, shape.num_tables, tile_tokens);
+        return cudaGetLastError();
+    });
 }
 
 cudaError_t race_causal_output(const bf16* q, const bf16* k, const bf16* v, const float* planes,

@@ -1,9 +1,16 @@
-// PyTorch bindings for the causal RACE v2 forward kernels (race_causal_fwd.cu
-// for v2a, race_causal_fwd_tc.cu for v2b).
+// PyTorch bindings for the causal RACE v2 kernels (race_causal_fwd.cu for the
+// v2a forward, race_causal_fwd_tc.cu for v2b, race_causal_bwd.cu for the
+// backward).
 //
 //   forward(q, k, v, W, beta, tile_tokens=0, tensor_cores=False) -> o
 //   forward_debug(q, k, v, W, beta, tile_tokens=0, tensor_cores=False)
 //       -> (o, prefix_A, prefix_B, final_A, final_B, tile_tokens)
+//   forward_train(q, k, v, W, beta, tile_tokens=0, tensor_cores=False)
+//       -> (o, workspace, tile_tokens)
+//   backward(grad_out, q, k, v, W, beta, workspace, tile_tokens, key_side=True)
+//       -> (dq, dk, dv, dbeta)
+//   backward_smem_bytes(head_dim, num_planes, num_tables) -> bytes
+//   backward_fits_on_device(head_dim, num_planes, num_tables) -> bool
 //   sub_chunk_tokens(head_dim, num_planes, tensor_cores=False) -> C
 //   select_tile_tokens(batch_heads, seq_len, head_dim, num_planes, num_tables,
 //                      tensor_cores=False) -> T_blk
@@ -14,6 +21,16 @@
 // tensor_cores=False runs v2a (fp32 CUDA cores), True runs v2b (bf16 tensor
 // cores, fp32 accumulation). The variant sets C and therefore the valid and
 // automatic tile lengths, so pass the same flag to the queries and the forward.
+//
+// forward_train returns the same o as forward (bit for bit) and the v2a
+// workspace after K2 ([tiles, B * H, L, R * (d + 1)] fp32, the exclusive
+// prefix state at each tile start) with its tile length, which is what the
+// backward reads. With tensor_cores=True, o comes from v2b and the saved
+// workspace from the v2a K1 and K2 (one extra pass over K and V), so the
+// backward is the fp32 gradient of the exact function either way.
+// backward computes dq, dk, dv (bf16, shapes of q) and dbeta (fp32, 0-dim on
+// q's device) from grad_out ([B, H, T, d] bf16) and that workspace. With
+// key_side=False only dq is computed and dk, dv, dbeta are returned as None.
 //
 // q, k, v: [B, H, T, d] bf16 CUDA, contiguous, 16-byte aligned, identical
 // shapes. W: [L, P, d] fp32 on the same device. beta: one-element floating
@@ -36,6 +53,7 @@
 #include <tuple>
 #include <vector>
 
+#include "race_causal_bwd.h"
 #include "race_causal_fwd.h"
 
 namespace {
@@ -106,6 +124,16 @@ void check_fits_device(const race::causal::CausalShape& shape, race::causal::Var
                 race::causal::output_pass_smem_bytes(shape, variant),
                 " bytes of shared memory per block for d=", shape.head_dim, ", P=", shape.num_planes,
                 ", L=", shape.num_tables, "; this GPU allows ", limit_bytes);
+}
+
+// Rejects shapes whose backward walks do not fit this GPU's shared memory.
+void check_backward_fits_device(const race::causal::CausalShape& shape) {
+    bool fits = false;
+    int limit_bytes = 0;
+    C10_CUDA_CHECK(race::causal::race_causal_backward_fits(shape, &fits, &limit_bytes));
+    TORCH_CHECK(fits, "the causal backward needs ", race::causal::backward_smem_bytes(shape),
+                " bytes of shared memory per block for d=", shape.head_dim, ", P=",
+                shape.num_planes, ", L=", shape.num_tables, "; this GPU allows ", limit_bytes);
 }
 
 int resolve_tile_tokens(const race::causal::CausalShape& shape, int64_t requested,
@@ -226,6 +254,94 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, int64_t> 
     return {result.out, prefix_mass, prefix_values, final_mass, final_values, result.tile_tokens};
 }
 
+std::tuple<at::Tensor, at::Tensor, int64_t> forward_train(const at::Tensor& q, const at::Tensor& k,
+                                                          const at::Tensor& v, const at::Tensor& W,
+                                                          const at::Tensor& beta,
+                                                          int64_t tile_tokens, bool tensor_cores) {
+    const race::causal::CausalShape shape = validate_inputs(q, k, v, W, beta);
+    const auto float_options = q.options().dtype(at::kFloat);
+    ForwardResult result =
+        run_forward(q, k, v, W, beta, shape, tile_tokens, false, to_variant(tensor_cores));
+    if (!result.workspace.defined()) return {result.out, at::empty({0}, float_options), 0};
+    check_backward_fits_device(shape);
+    if (!tensor_cores) return {result.out, result.workspace, result.tile_tokens};
+
+    // v2b's workspace sums bf16-rounded Phi_K; the backward reads the fp32 one.
+    const c10::cuda::CUDAGuard device_guard(q.device());
+    const int saved_tile_tokens =
+        resolve_tile_tokens(shape, tile_tokens, race::causal::Variant::kCudaCores);
+    const at::Tensor beta_device = beta_on_device(beta, q);
+    at::Tensor workspace = at::empty(
+        {static_cast<int64_t>(race::causal::workspace_floats(shape, saved_tile_tokens))},
+        float_options);
+    const cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+    C10_CUDA_CHECK(race::causal::race_causal_tile_sums(
+        bf16_ptr(k), bf16_ptr(v), W.data_ptr<float>(), beta_device.data_ptr<float>(),
+        workspace.data_ptr<float>(), shape, saved_tile_tokens, stream));
+    C10_CUDA_CHECK(race::causal::race_causal_tile_scan(workspace.data_ptr<float>(), nullptr, shape,
+                                                       saved_tile_tokens, stream));
+    return {result.out, workspace, saved_tile_tokens};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> backward(
+    const at::Tensor& grad_out, const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+    const at::Tensor& W, const at::Tensor& beta, const at::Tensor& workspace, int64_t tile_tokens,
+    bool key_side) {
+    const race::causal::CausalShape shape = validate_inputs(q, k, v, W, beta);
+    check_token_tensor(grad_out, "grad_out", q);
+    const auto float_options = q.options().dtype(at::kFloat);
+    at::Tensor dq = at::empty_like(q);
+    at::Tensor dk, dv, dbeta;
+    if (key_side) {
+        dk = at::empty_like(k);
+        dv = at::empty_like(v);
+        dbeta = at::empty({}, float_options);
+    }
+    if (shape.seq_len == 0 || shape.batch_heads == 0) {
+        if (key_side) dbeta.zero_();
+        return {dq, dk, dv, dbeta};
+    }
+    const c10::cuda::CUDAGuard device_guard(q.device());
+    check_backward_fits_device(shape);
+    TORCH_CHECK(tile_tokens > 0 && tile_tokens <= std::numeric_limits<int>::max() &&
+                    race::causal::is_valid_backward_tile_tokens(shape, static_cast<int>(tile_tokens)),
+                "tile_tokens must be a positive multiple of ",
+                race::causal::kBackwardSubChunkTokens, ", got ", tile_tokens);
+    const int tile = static_cast<int>(tile_tokens);
+    TORCH_CHECK(workspace.is_cuda() && workspace.device() == q.device() &&
+                    workspace.scalar_type() == at::kFloat && workspace.is_contiguous(),
+                "workspace must be a contiguous float32 tensor on q's device");
+    TORCH_CHECK(workspace.numel() ==
+                    static_cast<int64_t>(race::causal::workspace_floats(shape, tile)),
+                "workspace has ", workspace.numel(), " floats, expected ",
+                race::causal::workspace_floats(shape, tile), " for tile_tokens=", tile);
+
+    const at::Tensor beta_device = beta_on_device(beta, q);
+    at::Tensor scratch = at::empty(
+        {static_cast<int64_t>(race::causal::backward_workspace_floats(shape, tile))}, float_options);
+    const cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+    C10_CUDA_CHECK(race::causal::race_causal_backward(
+        bf16_ptr(grad_out), bf16_ptr(q), bf16_ptr(k), bf16_ptr(v), W.data_ptr<float>(),
+        beta_device.data_ptr<float>(), workspace.data_ptr<float>(), scratch.data_ptr<float>(),
+        bf16_ptr(dq), key_side ? bf16_ptr(dk) : nullptr, key_side ? bf16_ptr(dv) : nullptr,
+        key_side ? dbeta.data_ptr<float>() : nullptr, shape, tile,
+        key_side ? race::causal::KeySide::kRun : race::causal::KeySide::kSkip, stream));
+    return {dq, dk, dv, dbeta};
+}
+
+int64_t backward_smem_bytes(int64_t head_dim, int64_t num_planes, int64_t num_tables) {
+    return static_cast<int64_t>(
+        race::causal::backward_smem_bytes(make_shape(1, 1, head_dim, num_planes, num_tables)));
+}
+
+bool backward_fits_on_device(int64_t head_dim, int64_t num_planes, int64_t num_tables) {
+    bool fits = false;
+    int limit_bytes = 0;
+    C10_CUDA_CHECK(race::causal::race_causal_backward_fits(
+        make_shape(1, 1, head_dim, num_planes, num_tables), &fits, &limit_bytes));
+    return fits;
+}
+
 int64_t sub_chunk_tokens(int64_t head_dim, int64_t num_planes, bool tensor_cores) {
     make_shape(1, 1, head_dim, num_planes, 1);
     return race::causal::sub_chunk_tokens(static_cast<int>(head_dim), static_cast<int>(num_planes),
@@ -260,7 +376,7 @@ bool fits_on_device(int64_t head_dim, int64_t num_planes, int64_t num_tables, bo
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     namespace py = pybind11;
-    m.doc() = "Causal RACE Attention forward, chunk-parallel v2a and v2b (bf16 CUDA kernels)";
+    m.doc() = "Causal RACE Attention, chunk-parallel v2a and v2b forward and v2a backward (bf16 CUDA kernels)";
     m.def("forward", &forward, "Causal RACE forward: o = race_causal(q, k, v, W, beta)",
           py::arg("q"), py::arg("k"), py::arg("v"), py::arg("W"), py::arg("beta"),
           py::arg("tile_tokens") = 0, py::arg("tensor_cores") = false);
@@ -281,6 +397,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fits_on_device", &fits_on_device,
           "Whether the output pass fits the current device's shared memory", py::arg("head_dim"),
           py::arg("num_planes"), py::arg("num_tables"), py::arg("tensor_cores") = false);
+    m.def("forward_train", &forward_train,
+          "Causal RACE forward that also returns what the backward needs: "
+          "(o, workspace, tile_tokens)",
+          py::arg("q"), py::arg("k"), py::arg("v"), py::arg("W"), py::arg("beta"),
+          py::arg("tile_tokens") = 0, py::arg("tensor_cores") = false);
+    m.def("backward", &backward,
+          "Causal RACE backward from forward_train's workspace: (dq, dk, dv, dbeta)",
+          py::arg("grad_out"), py::arg("q"), py::arg("k"), py::arg("v"), py::arg("W"),
+          py::arg("beta"), py::arg("workspace"), py::arg("tile_tokens"),
+          py::arg("key_side") = true);
+    m.def("backward_smem_bytes", &backward_smem_bytes,
+          "Dynamic shared memory of the larger backward walk kernel in bytes",
+          py::arg("head_dim"), py::arg("num_planes"), py::arg("num_tables"));
+    m.def("backward_fits_on_device", &backward_fits_on_device,
+          "Whether the backward walks fit the current device's shared memory",
+          py::arg("head_dim"), py::arg("num_planes"), py::arg("num_tables"));
     m.def("precise_carry", &race::causal::tensor_cores_precise_carry,
           "Whether v2b was built with the hi/lo carry (RACE_CAUSAL_PRECISE_CARRY)");
 }

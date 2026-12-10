@@ -1,5 +1,9 @@
 """JIT build of the race_causal_v2 CUDA extension (kernels/ + torch binding).
 
+RACE_CAUSAL_ARCHS (for example "89") limits the build to those sm_XX targets
+and names the extension after them, so a quick single-architecture build
+never replaces the full one in the cache. The default builds every target.
+
 Usage:
     from build import load_extension
     race = load_extension()
@@ -31,9 +35,11 @@ SOURCES = [
     KERNEL_DIR / "torch_binding.cpp",
     KERNEL_DIR / "race_causal_fwd.cu",
     KERNEL_DIR / "race_causal_fwd_tc.cu",
+    KERNEL_DIR / "race_causal_bwd.cu",
 ]
 HEADERS = [
     KERNEL_DIR / "race_causal_fwd.h",
+    KERNEL_DIR / "race_causal_bwd.h",
     KERNEL_DIR / "race_causal_internal.cuh",
     NONCAUSAL_KERNEL_DIR / "race_common.cuh",
     NONCAUSAL_KERNEL_DIR / "race_internal.cuh",
@@ -73,11 +79,18 @@ def load_extension(verbose: bool = True) -> ModuleType:
         f"-DRACE_HEADERS_DIGEST={_headers_digest()}",
         f"-DRACE_CAUSAL_PRECISE_CARRY={int(precise_carry)}",
     ]
+    name = "race_causal_v2" if precise_carry else "race_causal_v2_single_carry"
+    cuda_flags = CUDA_FLAGS
+    archs = os.environ.get("RACE_CAUSAL_ARCHS", "").split()
+    if archs:
+        cuda_flags = [flag for flag in CUDA_FLAGS if not flag.startswith("-gencode")]
+        cuda_flags += [f"-gencode=arch=compute_{arch},code=sm_{arch}" for arch in archs]
+        name += "_sm" + "_".join(archs)
     return load(
-        name="race_causal_v2" if precise_carry else "race_causal_v2_single_carry",
+        name=name,
         sources=[str(source) for source in SOURCES],
         extra_cflags=CXX_FLAGS + defines,
-        extra_cuda_cflags=CUDA_FLAGS + defines,
+        extra_cuda_cflags=cuda_flags + defines,
         extra_include_paths=[str(KERNEL_DIR)],
         verbose=verbose,
     )
