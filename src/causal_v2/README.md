@@ -1,12 +1,13 @@
 # Causal RACE Attention forward, chunk-parallel v2a and v2b (CUDA)
 
-Causal forward pass of RACE Attention (arXiv 2510.04008, Algorithm 1 made causal, global normalization) as three bf16 CUDA kernels that are parallel over the sequence, with an fp64-capable PyTorch reference, a CPU model of the kernel decomposition, and tests.
-The design is `docs/causal_v2_design.md`; this directory implements both of its builds: v2a (fp32 CUDA cores, the default) and v2b (bf16 tensor cores through `nvcuda::wmma`, fp32 accumulation).
+Causal RACE Attention (arXiv 2510.04008, Algorithm 1 made causal, global normalization) as bf16 CUDA kernels that are parallel over the sequence: a forward pass in two builds and a backward pass, an autograd wrapper, an fp64-capable PyTorch reference of both passes, CPU models of the kernel decompositions, and tests.
+The design is `docs/causal_v2_design.md`; this directory implements both of its forward builds, v2a (fp32 CUDA cores, the default) and v2b (bf16 tensor cores through `nvcuda::wmma`, fp32 accumulation), and the v2a backward (section "Backward" below, derivation in `BACKWARD_DERIVATION.md`).
 
 Status: validated on an NVIDIA A10G (sm_86, 99 KB opt-in shared memory) with torch 2.10 and CUDA 12.8.
 All tests in `tests/` pass there for both variants (1681 passed, 38 skipped: the 18 d = 128, P = 5, L = 4 cases of each variant need 131-132 KiB of shared memory, and the two 2³¹-element tests are opt-in), and compute-sanitizer memcheck, racecheck, synccheck and initcheck report no errors on `infra/sanitize_cases.py`.
 The kernels compile with nvcc 12.8 for sm_80, sm_86, sm_89 and sm_90 with no spills.
 v2a measurements are in `benchmarks/a10g_first_run.md` and `benchmarks/a100_first_run.md`; the v2b measurements are in the v2b section below.
+The backward was added later and validated on an NVIDIA L4 (sm_89, 99 KB opt-in shared memory) with torch 2.11 and CUDA 12.8: its GPU tests pass there (118 passed), the forward suite still passes (1891 passed, 38 skipped), the forward outputs are bitwise unchanged, and compute-sanitizer reports no errors on the backward kernels; forward + backward timings against the authors' kernels are in `benchmarks/l4_causal_backward.md`.
 
 ## Math
 
@@ -26,14 +27,19 @@ This is not the repo's per-bucket normalization (`src/race_baseline.py`); `refer
 
 | path | what |
 |---|---|
-| `reference.py` | `race_causal_reference` (prefix-sum definition, blocked cumsum, any T), `race_causal_dense_reference` (masked T×T, tiny T), `race_causal_perbucket_reference` (the repo's form, the bridge), `race_causal_chunked_emulation` (the kernels' tile and sub-chunk decomposition, returns the prefix states) |
+| `reference.py` | `race_causal_reference` (prefix-sum definition, blocked cumsum, any T), `race_causal_dense_reference` (masked T×T, tiny T), `race_causal_perbucket_reference` (the repo's form, the bridge), `race_causal_chunked_emulation` (the kernels' tile and sub-chunk decomposition, returns the prefix states), `race_causal_backward_reference` (the VJP from prefix and suffix states, any T) and `race_causal_backward_emulation` (the backward kernels' decomposition) |
+| `BACKWARD_DERIVATION.md` | the backward's math, decomposition, saved tensors and determinism argument |
+| `ops.py` | `race_causal_attention`, the autograd wrapper (`RaceCausalFunction`) |
+| `kernels/race_causal_bwd.h`, `kernels/race_causal_bwd.cu` | the v2a backward: the query walk (B3a), the key walk (B3b), the dβ reduce (B4) and the launchers; B1 and B2 are K1 and K2 in `race_causal_fwd.cu` with per-token weights and the reverse scan order |
 | `kernels/race_causal_fwd.h` | plain C++ launcher API (no torch), tensor and workspace layouts, the `Variant` switch |
 | `kernels/race_causal_fwd.cu` | the v2a kernels (templated on d ∈ {64, 128} and P ∈ {1..5}, L at run time), the shared K2 scan and the public launchers for both variants |
 | `kernels/race_causal_fwd_tc.cu` | the v2b kernels (K1 and K3 on tensor cores), templated on d, P and L |
 | `kernels/race_causal_internal.cuh` | declarations shared by the two `.cu` files (shape dispatch, shared-memory opt-in, the v2b entry points, `RACE_CAUSAL_PRECISE_CARRY`) |
-| `kernels/torch_binding.cpp` | `forward`, `forward_debug`, and shape queries, each with `tensor_cores=False/True` |
+| `kernels/torch_binding.cpp` | `forward`, `forward_debug`, `forward_train`, `backward`, and shape queries |
 | `build.py` | JIT build via `torch.utils.cpp_extension.load`, `load_extension()` |
 | `tests/test_reference.py` | CPU tests of the references and the emulation |
+| `tests/test_backward_reference.py` | CPU tests of the backward reference and emulation against fp64 autograd, gradcheck, and the fp32 emulation against the GPU tolerance |
+| `tests/test_backward_cuda.py` | GPU tests of the backward and the wrapper (skipped without CUDA) |
 | `tests/test_kernel_layout.py` | CPU checks of both variants' index math, launch shapes and shared-memory layouts |
 | `tests/test_forward_cuda.py` | GPU tests of both variants (skipped without CUDA) |
 | `tests/test_host_cuda.py` | GPU tests that a CPU β gives the same bits as a CUDA β and does not synchronize |
@@ -45,7 +51,7 @@ The kernels include `src/noncausal/kernels/race_common.cuh` and `race_internal.c
 Inputs: q, k, v are [B, H, T, d] bf16 contiguous CUDA tensors with identical shapes and 16-byte aligned data, W is [L, P, d] fp32, β is a one-element tensor (CPU or CUDA).
 A CPU β is read on the host and written into a new device scalar, so it does not wait for the stream the way `beta.to(q.device())` would.
 Limits: d ∈ {64, 128}, P ∈ {1..5}, L ∈ {1..4}, B·H ≤ 65535, T ≤ 2³¹ − 4098, and the output pass must fit the GPU's shared memory (see below).
-Forward only: the binding is not an autograd function.
+`ops.race_causal_attention` is the differentiable entry point; the binding's functions are not autograd functions.
 
 ## Binding
 
@@ -66,6 +72,71 @@ The variant sets C and the automatic tile length, so pass the same `tensor_cores
 `prefix_A` is [B, H, tiles, L, R] and `prefix_B` is [B, H, tiles, L, R, d]: the exclusive prefix state at each tile start (the workspace after the scan).
 `final_A` and `final_B` are the state after all T tokens.
 `tile_tokens` forces T_blk (a positive multiple of C); the tests use it to exercise the scan with many or few tiles.
+
+## Autograd wrapper
+
+```python
+from ops import race_causal_attention
+o = race_causal_attention(q, k, v, W, beta)                     # q, k, v: [B, H, T, d] bf16 CUDA
+o.backward(grad_o)                                              # fills q.grad, k.grad, v.grad, beta.grad
+o = race_causal_attention(q, k, v, W, beta, tensor_cores=True)  # v2b forward, same v2a backward
+```
+
+W ([L, P, d] fp32) is a fixed buffer and gets no gradient (it must not require grad); β is a one-element tensor (typically an `nn.Parameter`) or a float.
+The backward is decorated with `once_differentiable` (a double backward raises) and honours `needs_input_grad`: unneeded gradients are returned as None, and when only dq is wanted the key side (B1, B2, B3b, B4) does not run.
+The binding underneath: `forward_train(q, k, v, W, beta, tile_tokens=0, tensor_cores=False) -> (o, workspace, tile_tokens)` and `backward(grad_out, q, k, v, W, beta, workspace, tile_tokens, key_side=True) -> (dq, dk, dv, dbeta)`.
+
+## Backward
+
+The backward is the exact VJP of the forward above (global normalization, no eps), derived and checked in fp64 in `BACKWARD_DERIVATION.md`.
+With gᵢ = ∂ℒ/∂Oᵢ: dΦ_Q,i = Bᵢgᵢ/Denᵢ + Aᵢ·dDenᵢ uses the forward's prefix states, and dΦ_K,j = ZBⱼvⱼ + ZAⱼ and dvⱼ = ZBⱼᵀΦ_K,j use suffix states ZBⱼ = ∑_{i≥j} Φ_Q,i ⊗ gᵢ/Denᵢ and ZAⱼ = ∑_{i≥j} Φ_Q,i·dDenᵢ, where dDenᵢ = −(gᵢ·Numᵢ)/Denᵢ².
+gᵢ·Numᵢ is formed in fp32 from the same terms the query side needs, so the backward never reads the bf16 output.
+
+What the training forward saves: the inputs and the forward's workspace after K2 (the exclusive prefix state at each tile start, S·(d+1) fp32 per tile per stream) with its tile length.
+`forward_train` runs the unchanged K1, K2 and K3, so its output is bitwise the output of `forward`.
+With `tensor_cores=True` the output comes from v2b and the saved workspace from one extra v2a K1 + K2 pass, so the gradient is the fp32 gradient of the exact function either way (and bitwise the same as with `tensor_cores=False`).
+Nothing O(T·S) is saved; Φ, Den, G and all in-tile states are recomputed.
+
+Five launches, one CTA of 256 threads per (tile, stream) for the walks:
+
+1. B3a `query_grad_kernel`: starts from the saved prefix and walks the tile's sub-chunks of C = 32 tokens in order.
+   Per sub-chunk: stage Q, K, V, dO; Φ_Q, Φ_K (the forward K3's arithmetic, so bitwise K3's Φ) and M = tril(dO Vᵀ); Y = dO Bᵀ + M Φ_K and A_inc = A + tril(1) Φ_K; per row Den = Φ_Q·A_inc, gNum = Φ_Q·Y, 1/Den and dDen (also written to global memory as the per-token weights); dΦ_Q = Y/Den + A_inc·dDen through φ to ∂ℒ/∂z; the state update; dq = (∂ℒ/∂z) W.
+2. B1: K1 (`tile_sums_kernel<D, P, true>`) over (q, dO) with the per-token weights: suffix tile totals.
+3. B2: K2 (`tile_scan_kernel<ScanOrder::kReverse>`): tile t receives the sum of tiles t+1..last.
+4. B3b `key_grad_kernel`: starts from the scanned suffix and walks the sub-chunks in reverse.
+   Per sub-chunk: stage Q, K, V and ĝ = dO/Den, dDen; Φ and E = tril(ĝVᵀ + dDen); G = tril(Φ_Q Φ_Kᵀ) and dΦ_K = V ZBᵀ + ZA + EᵀΦ_Q; dV = Φ_K ZB + Gᵀĝ and dΦ_K through φ; dk; ZB += Φ_Qᵀĝ, ZA += Φ_Qᵀ dDen.
+5. B4 `beta_grad_reduce_kernel`: one CTA sums the per-CTA dβ partials of B3a and B3b in a fixed order.
+
+The products are register micro-tiles on a 16×16 thread grid with a serial k loop; the matrices that 16 lanes read along a column have odd word strides; the feature axis is padded to a multiple of 16 with zero features.
+No atomics, one writer per output row, and a fixed order for every sum, so the gradients are bitwise reproducible for a fixed tile length (`test_backward_is_bitwise_deterministic`).
+Five barriers per sub-chunk in each walk.
+Registers (nvcc 12.8, -O3, `__launch_bounds__(256, 1)`): 56-102 on sm_80, sm_86 and sm_89, up to 110 on sm_90, no spills on any of the four.
+The forward's K1 and K2 gained a template parameter each (weighted or not, scan order); the forward instantiations compile to the same code, and the forward outputs and prefix states were checked bitwise equal to the previous build on the L4 (v2a and v2b, 6 shapes, 3 tile lengths).
+
+Backward dynamic shared memory (KiB, B3a / B3b) by (d, P) for L = 1..4; a shape runs only if the larger of the two fits the GPU's opt-in limit (`backward_fits_on_device`):
+
+| d | P | L = 1 | L = 2 | L = 3 | L = 4 |
+|---|---|---|---|---|---|
+| 64 | 1 | 30.1 / 38.2 | 30.9 / 39.0 | 31.6 / 39.8 | 32.4 / 40.5 |
+| 64 | 2 | 30.9 / 39.0 | 32.4 / 40.5 | 33.9 / 42.0 | 35.4 / 43.5 |
+| 64 | 3 | 31.6 / 39.8 | 33.9 / 42.0 | 44.2 / 52.4 | 46.5 / 54.6 |
+| 64 | 4 | 32.4 / 40.5 | 43.5 / 51.6 | 58.6 / 62.8 | 73.8 / 73.9 |
+| 64 | 5 | 41.2 / 49.4 | 69.2 / 69.4 | 97.2 / 93.2 | 125.2 / 117.2 |
+| 128 | 1 | 50.4 / 62.5 | 51.4 / 63.5 | 52.4 / 64.5 | 53.4 / 65.5 |
+| 128 | 2 | 51.4 / 63.5 | 53.4 / 65.5 | 55.4 / 67.5 | 57.4 / 69.5 |
+| 128 | 3 | 52.4 / 64.5 | 55.4 / 67.5 | 70.5 / 82.6 | 73.5 / 85.6 |
+| 128 | 4 | 53.4 / 65.5 | 69.5 / 81.6 | 85.6 / 97.8 | 101.8 / 113.9 |
+| 128 | 5 | 66.5 / 78.6 | 95.8 / 107.9 | 133.0 / 137.1 | 170.2 / 166.4 |
+
+On a 99 KiB GPU (L4, L40S, A10G) the backward therefore does not run for d = 64, P = 5, L = 4, for d = 128, P = 4, L = 4, or for d = 128, P = 5, L ≥ 2, although the forward runs for the first two; the binding refuses them with a message.
+Config A (d = 64, P = 4, L = 4) needs 73.9 KiB and the authors' training shape (d = 128, P = 3, L = 3) 82.6 KiB.
+
+Backward tolerance (derived in `tests/causal_numerics.py`, "Gradients"): |G − G_ref| ≤ 2⁻⁸|G_ref| + 5·10⁻⁵·max(1, β)·S_G for dq, dk, dv and |dβ − dβ_ref| ≤ 10⁻⁶·max(1, β)·S_β, the non-causal backward's form, where S_G is the per-head scale of the fp32 error (the gradient with respect to u pushed through W for dq and dk, max|dv| for dv).
+The fp32 emulation of the kernels' decomposition uses at most 2.4% of the absolute term on CPU.
+On the L4, over test_backward_cuda.py's grid (441 cases with T > 1, d ∈ {64, 128}, seven (P, L) pairs including (3, 3), β ∈ {1/√d, 1, 2}), the largest errors relative to the largest reference entry were 3.6·10⁻³ (dq), 3.7·10⁻³ (dk), 3.8·10⁻³ (dv), all below bf16's 2⁻⁸ = 3.9·10⁻³, and 1.8·10⁻³ for dβ (which cancels heavily); the largest fractions of the tolerance used were 0.92, 0.93, 0.97 and 0.06, the rounding term dominating as for the non-causal backward.
+
+Not done: a tensor-core (v2b) backward.
+`tensor_cores=True` in the wrapper runs the v2b forward with the v2a backward.
 
 ## Kernels (v2a)
 
@@ -124,6 +195,9 @@ From this directory, with the project venv:
 python build.py                                                        # JIT build, prints the ptxas report
 python -m pytest -q tests/test_reference.py tests/test_kernel_layout.py   # CPU, a few seconds
 python -m pytest -q tests/test_forward_cuda.py                         # GPU
+python -m pytest -q tests/test_backward_reference.py                   # CPU, backward derivation, ~10 s
+python -m pytest -q tests/test_backward_cuda.py                        # GPU, backward, ~5 s on an L4
+RACE_CAUSAL_ARCHS=89 python build.py                                   # sm_89 only, a ~40 s build for iterating
 RACE_CAUSAL_HUGE=1 python -m pytest -q tests/test_forward_cuda.py -k 2_to_the_31   # 2^31 elements, ~25 GB
 python bench/bench_causal.py                                           # v2a, T = 2^14 .. 2^21, B·H = 8
 python bench/bench_causal.py --variant v2b                             # v2b, same table

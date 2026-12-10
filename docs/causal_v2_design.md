@@ -686,7 +686,10 @@ K1 (the non-causal design, ~29 KiB worst case) and K2 (no shared memory) stay un
 With 2 CTAs of 256 threads, A100 runs 16 warps per SM (25% occupancy); that is enough here because each warp has independent work (4×4 register micro-tiles in v2a, several MMAs in flight in v2b) and other CTAs cover the load phases.
 On L40S, config B is the tight case: it runs only as v2a with DV_SPLIT = 2 or v2b with C = 32 and without PRECISE_CARRY (88.9 KiB).
 
-## 11. Backward outline (design only)
+## 11. Backward outline
+
+This section was written before the backward existed.
+The v2a backward is now implemented (`src/causal_v2/kernels/race_causal_bwd.cu`, derivation in `src/causal_v2/BACKWARD_DERIVATION.md`); section 11.5 lists where it departs from this outline.
 
 ### 11.1 Math
 
@@ -739,6 +742,24 @@ One backward walk could recover prefixes by subtracting (B ← B - Φ_Kᵀ V, wh
 - Every dQ, dK, dV row is owned by exactly one CTA (the one whose tile holds that row), so no atomics.
 - The tile scans run in a fixed order; dβ uses a fixed tree.
 - Result: bitwise reproducible gradients, which the non-causal design requires for training.
+
+### 11.5 What the implementation changed
+
+- **Launch order B3a, B1, B2, B3b, B4, not B1 first.**
+  The outline's B1 reads O and D to form ĝ, which needs D saved by the forward and uses the bf16-rounded O in ⟨g_i, O_i⟩.
+  The implementation runs B3a first: it recomputes D_i = Φ_Q,i·A_i and ⟨g_i, N_i⟩ = Φ_Q,i·(B_i g_i) in fp32 from the saved prefix, and writes the two per-token weights 1/D_i and dD_i = -⟨g_i, N_i⟩/D_i² (8 bytes per token per stream) for B1 and B3b.
+  So D is not saved, K3 is unchanged, O is never read, and the rounding of O does not enter the gradient.
+- **B1 and B2 are K1 and K2**, with a template parameter each: K1 multiplies each token's row by its weights (Φ_Q ⊗ [g/D, dD] in place of Φ_K ⊗ [v, 1]), and K2 scans in reverse.
+  The forward instantiations compile to the same code; the forward outputs were checked bitwise equal to the previous build.
+- **Sub-chunk C = 32 in both walks**, not the forward's 64, so that the d = 128, P = 3, L = 3 walks fit 99 KiB of shared memory (82.6 KiB for B3b).
+- **The extra column is split out.**
+  The kernels keep ZB (S × d) and ZA (S) as separate arrays, in the forward's [B | A] layout, rather than one S × (d+1) matrix with ĝ = [g/D, dD].
+- **Through φ:** the implementation uses the same per-feature form as the non-causal backward, h_t = ∑_r φ_r dφ_r c_rt, with c_rt the corner sign minus its expectation, then dz = β·h·(1 - u²), dx = ∑ dz·w and dβ += u·h; this is the formula of 11.1 written per table.
+- **dβ:** each walk CTA writes one partial (B3a for the query side, B3b for the key side) and B4 sums them with one CTA in a fixed order, not a tree; there are at most a few thousand partials.
+- **No dW**, as planned; W must not require grad.
+- **Not built:** a tensor-core (v2b) backward.
+  With `tensor_cores=True` the forward output comes from v2b and the saved workspace from an extra v2a K1 + K2 pass, so the v2a backward computes the fp32 gradient of the exact function.
+- **Shared memory** limits the backward on 99 KiB GPUs more than the forward: it does not run for d = 64, P = 5, L = 4 or d = 128, P = 4, L = 4, which the v2a forward runs (table in `src/causal_v2/README.md`).
 
 ## 12. Test and benchmark plan
 
