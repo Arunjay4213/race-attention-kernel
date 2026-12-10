@@ -224,3 +224,19 @@ def test_float_beta_double_backward_and_checks(race, ops):
         grad_q.float().sum().backward()
     with pytest.raises(ValueError):
         ops.race_causal_attention(q, k, v, W.clone().requires_grad_(), beta_t)
+
+
+def test_tolerance_sees_one_dropped_query(race):
+    # The tolerance is tight enough that losing one query's contribution to
+    # the suffix states fails: the kernel's dv against a reference whose dO
+    # has one middle query zeroed (a change of about 1/500 of a dv row near
+    # it, against bf16 rounding of 2^-8).
+    q, k, v, W, grad_o = make_case(19, 1, 1, 1000, 64, 4, 4)
+    beta = 0.125
+    _, got, _ = kernel_backward(race, q, k, v, W, beta, grad_o)
+    check_against_reference(got, q, k, v, W, beta, grad_o)
+    dropped = grad_o.clone()
+    dropped[..., 500, :] = 0
+    (_, _, dv, _), scales = reference_backward(dropped, q, k, v, W, beta)
+    with pytest.raises(AssertionError):
+        assert_grad_close(got[2], dv, scales[2], beta, "dv")
