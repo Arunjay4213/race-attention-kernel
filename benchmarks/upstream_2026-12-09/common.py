@@ -2,7 +2,8 @@
 import os, sys, pathlib
 os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "8.9")
 ROOT = pathlib.Path.home() / "race-cmp"
-OURS = ROOT / "ours"
+# RACE_OURS points at another checkout of our repo (the causal backward run used ~/race-bwd).
+OURS = pathlib.Path(os.environ.get("RACE_OURS", ROOT / "ours"))
 UP = ROOT / "up"
 
 def load_ours_causal():
@@ -11,6 +12,14 @@ def load_ours_causal():
     ext = b.load_extension()
     sys.path.pop(0); sys.modules.pop("build", None)
     return ext
+
+def load_ours_causal_ops():
+    """src/causal_v2/ops.py (race_causal_attention, the autograd wrapper with the causal backward)."""
+    sys.path.insert(0, str(OURS / "src" / "causal_v2"))
+    sys.modules.pop("build", None)
+    import ops
+    sys.path.pop(0)
+    return ops
 
 def load_ours_noncausal():
     sys.path.insert(0, str(OURS / "src" / "noncausal"))
